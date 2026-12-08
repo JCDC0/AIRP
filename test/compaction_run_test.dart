@@ -119,12 +119,65 @@ void main() {
     },
   );
 
-  test("a merged chronicle's own sections are folded in and retired", () async {
+  test("a merged chronicle's standard sections are adopted in-place without losing history", () async {
     chat.loadSession(
       session([
         ChatMessage(
           text:
               '**[Chronicle]**\n\n## Story So Far\n\nDay 1: they meet.\n\n'
+              '## Characters\n\nWu, a fixer.',
+          isUser: false,
+          isChronicle: true,
+        ),
+        ChatMessage(text: 'Day 2.', isUser: true),
+        ChatMessage(text: 'They strike a deal.', isUser: false),
+      ]),
+    );
+    final prompts = <String>[];
+    chat.oneShotDetectOverride = (prompt) async {
+      prompts.add(prompt);
+      return ToolDetectionResult(
+        type: 'tool_call',
+        toolName: CompactionService.toolName,
+        toolArguments: jsonEncode({
+          'heading': 'Key Events',
+          'mode': 'patch',
+          'edits': [],
+          'content': 'Day 2: a deal.',
+        }),
+      );
+    };
+
+    await chat.compactWithRules(
+      rules: [
+        CompactRule(id: 'k', name: 'Key Events', prompt: 'Chronology.'),
+        CompactRule(
+          id: 'c',
+          name: 'Characters',
+          prompt: 'Cast.',
+          enabled: false,
+        ),
+      ],
+      asChronicle: true,
+      blockCount: 0,
+    );
+
+    expect(prompts.single, isNot(contains('LEFTOVER SECTIONS')));
+    expect(prompts.single, contains('locked to incremental updates'));
+    expect(
+      chat.lastCompactAfter,
+      '## Key Events\n\nDay 1: they meet.\n\nDay 2: a deal.\n\n'
+      '## Characters\n\nWu, a fixer.',
+      reason: 'Story So Far was adopted as Key Events preserving Day 1 intact',
+    );
+  });
+
+  test("unrecognized leftover sections are folded in and retired", () async {
+    chat.loadSession(
+      session([
+        ChatMessage(
+          text:
+              '**[Chronicle]**\n\n## Legacy Scratchpad\n\nDay 1: they meet.\n\n'
               '## Characters\n\nWu, a fixer.',
           isUser: false,
           isChronicle: true,
@@ -153,12 +206,144 @@ void main() {
       blockCount: 0,
     );
 
-    expect(prompts.single, contains('LEFTOVER SECTIONS: "Story So Far"'));
+    expect(prompts.single, contains('LEFTOVER SECTIONS: "Legacy Scratchpad"'));
     expect(
       chat.lastCompactAfter,
       '## Characters\n\nWu, a fixer.\n\n'
       '## Key Events\n\nDay 1: they meet. Day 2: a deal.',
-      reason: 'the story is told once, and a disabled rule keeps its section',
+      reason: 'unrecognized leftovers still fold and retire while disabled rules stay',
     );
+  });
+
+  test('patch mode updates a chronicle section without losing prior lines', () async {
+    chat.loadSession(
+      session([
+        ChatMessage(
+          text:
+              '**[Chronicle]**\n\n## Relationships and Dynamics\n\n'
+              '- Arc 1: Schiwi met Reina in the undercity.\n'
+              '- Arc 2: Schiwi distrusts Wu.',
+          isUser: false,
+          isChronicle: true,
+        ),
+        ChatMessage(text: 'Wu saves Schiwi.', isUser: true),
+        ChatMessage(text: 'Schiwi thanks him.', isUser: false),
+      ]),
+    );
+    final prompts = <String>[];
+    chat.oneShotDetectOverride = (prompt) async {
+      prompts.add(prompt);
+      return ToolDetectionResult(
+        type: 'tool_call',
+        toolName: CompactionService.toolName,
+        toolArguments: jsonEncode({
+          'heading': 'Relationships and Dynamics',
+          'mode': 'patch',
+          'edits': [
+            {
+              'find': '- Arc 2: Schiwi distrusts Wu.',
+              'replace': '- Arc 2: Schiwi came to trust Wu after he saved her.',
+            },
+          ],
+          'content': '- Arc 3: They agreed to work together.',
+        }),
+      );
+    };
+
+    expect(
+      await chat.compactWithRules(
+        rules: [rule],
+        asChronicle: true,
+        blockCount: 0,
+      ),
+      isNull,
+    );
+
+    expect(prompts.single, contains(CompactionService.reviseNotice));
+    expect(
+      chat.lastCompactAfter,
+      contains('- Arc 1: Schiwi met Reina in the undercity.'),
+    );
+    expect(
+      chat.lastCompactAfter,
+      contains('- Arc 2: Schiwi came to trust Wu after he saved her.'),
+    );
+    expect(
+      chat.lastCompactAfter,
+      contains('- Arc 3: They agreed to work together.'),
+    );
+  });
+
+  test('deferCommit stages changes so rejecting leaves the conversation untouched', () async {
+    chat.loadSession(
+      session([
+        ChatMessage(
+          text:
+              '**[Chronicle]**\n\n## Relationships and Dynamics\n\n'
+              'Schiwi distrusts Wu.',
+          isUser: false,
+          isChronicle: true,
+        ),
+        ChatMessage(text: 'Wu saves Schiwi.', isUser: true),
+        ChatMessage(text: 'Schiwi thanks him.', isUser: false),
+      ]),
+    );
+    chat.oneShotDetectOverride = (_) async =>
+        edit('Relationships and Dynamics', 'Rewritten badly.');
+
+    expect(
+      await chat.compactWithRules(
+        rules: [rule],
+        asChronicle: true,
+        blockCount: 0,
+        deferCommit: true,
+      ),
+      isNull,
+    );
+
+    expect(chat.hasPendingCompaction, isTrue);
+    expect(chat.currentSessionId, '100', reason: 'not branched before accept');
+    expect(chat.takePointAtChronicle(), isFalse);
+    expect(chat.lastCompactAfter, contains('Rewritten badly.'));
+
+    chat.discardPendingCompaction();
+    expect(chat.hasPendingCompaction, isFalse);
+    expect(chat.currentSessionId, '100');
+    expect(chat.currentChronicle!.text, contains('Schiwi distrusts Wu.'));
+    expect(chat.messages, hasLength(3));
+  });
+
+  test('deferCommit followed by commitPendingCompaction branches and points at chronicle', () async {
+    chat.loadSession(
+      session([
+        ChatMessage(
+          text:
+              '**[Chronicle]**\n\n## Relationships and Dynamics\n\n'
+              'Schiwi distrusts Wu.',
+          isUser: false,
+          isChronicle: true,
+        ),
+        ChatMessage(text: 'Wu saves Schiwi.', isUser: true),
+        ChatMessage(text: 'Schiwi thanks him.', isUser: false),
+      ]),
+    );
+    chat.oneShotDetectOverride = (_) async =>
+        edit('Relationships and Dynamics', 'Schiwi trusts Wu.');
+
+    expect(
+      await chat.compactWithRules(
+        rules: [rule],
+        asChronicle: true,
+        blockCount: 0,
+        deferCommit: true,
+      ),
+      isNull,
+    );
+
+    expect(await chat.commitPendingCompaction(), isTrue);
+    expect(chat.hasPendingCompaction, isFalse);
+    expect(chat.currentSessionId, isNot('100'));
+    expect(chat.currentChronicle!.text, contains('Schiwi trusts Wu.'));
+    expect(chat.takePointAtChronicle(), isTrue);
   });
 }

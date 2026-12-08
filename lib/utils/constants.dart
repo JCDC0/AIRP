@@ -99,7 +99,7 @@ class SummarizeDefaults {
       'You are an out-of-character summarizer. Read the following roleplay conversation transcript and produce a concise, third-person narrative summary of events. Capture: key plot developments, decisions made, relationships and emotional states, the current situation, and any unresolved threads. Do NOT include raw dialogue quotes. Keep it dense and information-rich, aim for 200-400 words. Output ONLY the summary, no preamble.\n\nCONVERSATION TRANSCRIPT:\n';
 
   static const String defaultVoiceSamplesPrompt =
-      'You are an out-of-character character analyst. From the following roleplay conversation transcript, identify each distinct character (including the user persona) and produce 3-5 characteristic short voice samples per character — sentence-length snippets that demonstrate how that character speaks (vocabulary, tone, quirks). Format as Markdown headings per character, with a bulleted list of samples below each heading. Do NOT invent new content; only extract speech patterns already present in the transcript. Output ONLY the voice samples, no preamble.\n\nCONVERSATION TRANSCRIPT:\n';
+      'You are an out-of-character character analyst. From the following roleplay conversation transcript, identify each distinct character (including the user persona) and produce 3-5 characteristic short voice samples per character: sentence-length snippets that demonstrate how that character speaks (vocabulary, tone, quirks). Format as Markdown headings per character, with a bulleted list of samples below each heading. Do NOT invent new content; only extract speech patterns already present in the transcript. Output ONLY the voice samples, no preamble.\n\nCONVERSATION TRANSCRIPT:\n';
 
   static const int minBlocks = 0;
   static const int maxBlocks = 40;
@@ -135,6 +135,11 @@ class SummarizeDefaults {
 
   /// Whether the compact run shows its shared document in an editable box.
   static const String prefShowLiveDocument = 'airp_summarize_live_document';
+
+  /// Whether a completed compaction waits for Accept/Reject in the diff dialog
+  /// before mutating or branching the conversation.
+  static const String prefReviewBeforeApply =
+      'airp_summarize_review_before_apply';
 
   static const String ruleNameSummary = 'Story So Far';
   static const String ruleNameVoices = 'Cast and Voices';

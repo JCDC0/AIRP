@@ -55,6 +55,9 @@ enum DocumentEditMode {
   /// Create the section, or overwrite its body if it exists.
   replace,
 
+  /// Apply targeted find/replace tweaks and optionally append new material.
+  patch,
+
   /// Add to the end of an existing section's body, creating it if absent.
   append,
 
@@ -62,8 +65,18 @@ enum DocumentEditMode {
   remove,
 }
 
+/// One targeted find/replace edit inside an existing section body.
+class DocumentPatchEdit {
+  final String find;
+  final String replace;
+
+  const DocumentPatchEdit({required this.find, required this.replace});
+}
+
 DocumentEditMode _modeFromName(String? raw) {
   switch ((raw ?? '').trim().toLowerCase()) {
+    case 'patch':
+      return DocumentEditMode.patch;
     case 'append':
       return DocumentEditMode.append;
     case 'remove':
@@ -128,6 +141,104 @@ class CompactDocument {
     sections[index] = DocumentSection(heading: existing.heading, body: body);
   }
 
+  /// Applies targeted [edits] and an optional [appendContent] to [heading]
+  /// while leaving untouched text in the section intact.
+  ///
+  /// Each edit matches exact substring first, then falls back to contiguous
+  /// trimmed-line matching and collapsed-whitespace line matching so minor
+  /// spacing differences do not drop a valid tweak. Unmatched edits are
+  /// skipped rather than risking duplication or corruption.
+  void applyPatch({
+    required String heading,
+    List<DocumentPatchEdit> edits = const [],
+    String appendContent = '',
+  }) {
+    final key = heading.trim();
+    if (key.isEmpty) return;
+
+    final index = sections.indexWhere(
+      (s) => s.heading.trim().toLowerCase() == key.toLowerCase(),
+    );
+    final cleanAppend = appendContent.trim().isEmpty
+        ? ''
+        : _cleanContent(key, appendContent);
+
+    if (index < 0) {
+      final seed = cleanAppend.isNotEmpty
+          ? cleanAppend
+          : edits
+                .map((e) => e.replace.trim())
+                .where((s) => s.isNotEmpty)
+                .join('\n\n');
+      if (seed.isEmpty) return;
+      sections.add(
+        DocumentSection(heading: key, body: _cleanContent(key, seed)),
+      );
+      return;
+    }
+
+    final existing = sections[index];
+    var body = existing.body.replaceAll('\r\n', '\n');
+    for (final edit in edits) {
+      final find = edit.find.replaceAll('\r\n', '\n');
+      if (find.trim().isEmpty) continue;
+      final replacement = edit.replace.replaceAll('\r\n', '\n');
+      body = _replaceOnce(body, find, replacement);
+    }
+
+    body = body.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    if (cleanAppend.isNotEmpty) {
+      body = body.isEmpty ? cleanAppend : '$body\n\n$cleanAppend';
+    }
+    final cleaned = body.isEmpty ? '' : _cleanContent(existing.heading, body);
+    sections[index] = DocumentSection(heading: existing.heading, body: cleaned);
+  }
+
+  static String _replaceOnce(String body, String find, String replacement) {
+    final exactIndex = body.indexOf(find);
+    if (exactIndex >= 0) {
+      return body.replaceRange(exactIndex, exactIndex + find.length, replacement);
+    }
+
+    final bodyLines = body.split('\n');
+    final findLines = find.trim().split('\n');
+    if (findLines.isEmpty || findLines.length > bodyLines.length) return body;
+
+    String normalize(String line, {required bool collapseSpaces}) {
+      final trimmed = line.trim();
+      return collapseSpaces
+          ? trimmed.replaceAll(RegExp(r'[ \t]+'), ' ')
+          : trimmed;
+    }
+
+    for (final collapseSpaces in const [false, true]) {
+      final target = [
+        for (final l in findLines) normalize(l, collapseSpaces: collapseSpaces),
+      ];
+      for (var i = 0; i <= bodyLines.length - target.length; i++) {
+        var matched = true;
+        for (var j = 0; j < target.length; j++) {
+          if (normalize(bodyLines[i + j], collapseSpaces: collapseSpaces) !=
+              target[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          final before = bodyLines.sublist(0, i);
+          final after = bodyLines.sublist(i + target.length);
+          final next = <String>[
+            ...before,
+            if (replacement.isNotEmpty) ...replacement.split('\n'),
+            ...after,
+          ];
+          return next.join('\n');
+        }
+      }
+    }
+    return body;
+  }
+
   /// Whether [heading] names a section already in the document.
   bool hasSection(String heading) {
     final key = heading.trim().toLowerCase();
@@ -183,6 +294,7 @@ class CompactDocument {
     String rawJson, {
     String? ownHeading,
     Iterable<String> retiring = const [],
+    bool disallowReplace = false,
   }) {
     Map<String, dynamic> args;
     try {
@@ -205,12 +317,76 @@ class CompactDocument {
             (!hasSection(heading) || retiringHit))
         ? own
         : heading.trim();
-    applyEdit(
-      heading: target,
-      content: content is String ? content : '',
-      mode: mode,
-    );
+    final parsedEdits = _parsePatchEdits(args['edits']);
+    final textContent = content is String ? content : '';
+
+    if (mode == DocumentEditMode.patch) {
+      applyPatch(
+        heading: target,
+        edits: parsedEdits,
+        appendContent: textContent,
+      );
+      return target;
+    }
+
+    // Safety guard for existing chronicle sections: even if a provider ignores
+    // the incremental-only schema enum and sends replace/remove, refuse to wipe
+    // out an existing section.
+    if (disallowReplace && hasSection(target)) {
+      if (mode == DocumentEditMode.remove) {
+        return target;
+      }
+      if (mode == DocumentEditMode.replace) {
+        if (parsedEdits.isNotEmpty) {
+          applyPatch(
+            heading: target,
+            edits: parsedEdits,
+            appendContent: textContent,
+          );
+          return target;
+        }
+        final existing = sections.firstWhere(
+          (s) => s.heading.trim().toLowerCase() == target.toLowerCase(),
+        );
+        final existingWords = _wordCount(existing.body);
+        final incomingWords = _wordCount(textContent);
+        if (textContent.trim().isEmpty) {
+          return target;
+        }
+        if (existingWords > 0 && incomingWords < (existingWords * 0.75).floor()) {
+          applyEdit(
+            heading: target,
+            content: textContent,
+            mode: DocumentEditMode.append,
+          );
+          return target;
+        }
+      }
+    }
+
+    applyEdit(heading: target, content: textContent, mode: mode);
     return target;
+  }
+
+  static int _wordCount(String text) => RegExp(r'\S+').allMatches(text).length;
+
+  static List<DocumentPatchEdit> _parsePatchEdits(dynamic raw) {
+    if (raw is! List) return const [];
+    final out = <DocumentPatchEdit>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final map = Map<String, dynamic>.from(item);
+      final find = map['find'] ?? map['old_text'] ?? map['old'];
+      final replace = map['replace'] ?? map['new_text'] ?? map['new'] ?? '';
+      if (find is! String || find.trim().isEmpty) continue;
+      out.add(
+        DocumentPatchEdit(
+          find: find,
+          replace: replace is String ? replace : '',
+        ),
+      );
+    }
+    return out;
   }
 
   /// Renders to markdown. Headings are `##` so they paint through the
@@ -273,40 +449,82 @@ class CompactionService {
   static const String toolName = 'edit_document';
 
   static const String _toolDescription =
-      'Edit the shared compaction document. Call this exactly once with the '
-      'section you are responsible for. Use mode "replace" to write or rewrite '
-      'a section, which is almost always the right choice; "append" only to '
-      'add to a section an earlier rule owns, never to extend your own; and '
-      '"remove" to delete a section that the conversation has made obsolete. '
-      'Write the section body as plain markdown prose, with no heading inside '
-      'the content field.';
+      'Edit the shared compaction document. Call this exactly once for the '
+      'section you are responsible for. Modes: "patch" (preferred when '
+      'updating an existing chronicle section: apply targeted find/replace '
+      'tweaks in "edits" and optionally append new material in "content", '
+      'leaving untouched history intact), "replace" (write a new section or '
+      'rewrite one when restructuring), "append" (add new material to the end '
+      'of an existing section), and "remove" (delete an obsolete section). '
+      'Write markdown prose without repeating the section heading inside '
+      'content.';
 
   static const String systemInstruction =
       'You maintain a single shared reference document that summarises a '
-      'roleplay conversation. You are given the document as it stands and one '
-      'instruction describing the section you are responsible for. Call the '
-      'edit_document tool exactly once. When the document already contains '
-      'your section, REWRITE it in full with mode replace so the result is one '
-      'section covering both what it already recorded and whatever the '
-      'transcript adds, merging and condensing rather than tacking new '
-      'material onto the end. Record only what the transcript and the existing '
-      'document establish; invent nothing. Do not restate sections another '
-      'rule already owns.';
+      'roleplay conversation. You are given the conversation transcript, the '
+      'document built so far in this run, and one instruction describing the '
+      'section you are responsible for. Call the edit_document tool exactly '
+      'once for your section. Record only what the transcript establishes; '
+      'invent nothing. Do not repeat sections another rule already wrote.';
 
-  /// Shown to the model whenever the document is not empty.
+  static const String chronicleSystemInstruction =
+      'You maintain a cumulative, long-term chronicle across multiple roleplay '
+      'conversations. You are given the latest conversation transcript, the '
+      'standing chronicle document so far, and one instruction describing the '
+      'section you are responsible for. Call the edit_document tool exactly '
+      'once.\n'
+      'PRESERVATION RULES:\n'
+      '- DOCUMENT SO FAR is the canonical record of all prior conversations. '
+      'The transcript above is ONLY the latest conversation to integrate into '
+      'it, not a replacement for the story so far.\n'
+      '- Preserve established facts, plot lines, arcs, character details, '
+      'relationships, lore, and open threads from your existing section unless '
+      'the new transcript explicitly resolves, updates, or contradicts them.\n'
+      '- Do NOT rewrite the chronicle from scratch, drop earlier plot lines, '
+      'or replace the core of the chronicle with only the recent '
+      'conversation.\n'
+      '- When your section already exists in DOCUMENT SO FAR, prefer mode '
+      '"patch": use "edits" (find/replace) for targeted updates, status '
+      'changes, or cleaning up redundancy, and "content" to append new '
+      'developments from the transcript. If nothing in your section changed, '
+      'call "patch" with empty edits and empty content.\n'
+      '- Use mode "replace" only when creating your section for the first '
+      'time, folding in leftover sections, or when a structural reorganization '
+      'is genuinely needed, and still keep all established history and details '
+      'intact.\n'
+      '- Any word-count or length target in your rule instruction applies only '
+      'to the NEW material added from this conversation, never as a cap that '
+      'forces deleting prior chronicle history.\n'
+      '- Record only what the existing chronicle and the transcript establish; '
+      'invent nothing. Do not restate sections another rule owns.';
+
+  /// Selects the system instruction for simple compaction or chronicle mode.
+  static String systemInstructionFor({required bool asChronicle}) =>
+      asChronicle ? chronicleSystemInstruction : systemInstruction;
+
+  /// Shown in Chronicle mode whenever the standing document is not empty.
   ///
-  /// A chronicle run seeds the document from the standing chronicle and then
-  /// hands the model a transcript of only the NEW messages, because
-  /// `_buildTranscript` excludes the chronicle itself. Without this, the
-  /// obvious move is to append the new events to a section that already looks
-  /// finished, so the chronicle grew every run and nothing already in it was
-  /// ever revisited or condensed.
+  /// Guides the model to preserve prior chronicle history, make targeted
+  /// tweaks via patch, and fold in new developments proportionally rather than
+  /// rewriting the whole chronicle around the newest conversation.
   static const String reviseNotice =
-      'THE DOCUMENT ABOVE ALREADY COVERS EARLIER CONVERSATIONS. Your section '
-      'must end as ONE section covering both what it already records and what '
-      'the transcript below adds. Rewrite it in full with mode replace, '
-      'condensing older entries as needed to respect any length limit your '
-      'instruction sets. Do not append a second pass onto the end of it.';
+      'CHRONICLE UPDATE: DOCUMENT SO FAR above is the canonical long-term '
+      'chronicle from earlier conversations, and CONVERSATION TRANSCRIPT above '
+      'is only the latest conversation to fold into it. Preserve existing '
+      'plot lines, character details, and established history; do not rewrite '
+      'the whole section or replace earlier history with only the recent '
+      'conversation. Prefer mode "patch" with targeted find/replace edits to '
+      'tweak or clean existing entries plus optional "content" to add new '
+      'developments. Treat any word limit in your rule instruction as a guide '
+      'for the new additions only, not a reason to cut prior chronicle '
+      'history.';
+
+  /// Shown in Simple mode whenever earlier rules already populated the
+  /// shared document in the current run.
+  static const String simpleContextNotice =
+      'DOCUMENT SO FAR above holds sections written by earlier rules for this '
+      'same conversation. Write your own section without repeating what they '
+      'already cover.';
 
   /// Sections in a seeded document that no rule owns.
   ///
@@ -337,15 +555,197 @@ class CompactionService {
       'LEFTOVER SECTIONS: ${leftovers.map((h) => '"$h"').join(', ')} '
       'belong to no rule. They are left over from an earlier format and are '
       'deleted when this run ends. Fold anything in them that belongs in your '
-      'section, "$ownHeading", into it now, condensed, so nothing that matters '
-      'is lost. Do not edit or recreate the leftover sections themselves.';
+      'section, "$ownHeading", into it now, preserving important details so '
+      'nothing that matters is lost. Do not edit or recreate the leftover '
+      'sections themselves.';
+
+  static const String _incrementalToolDescription =
+      'Update your existing chronicle section without rewriting it from '
+      'scratch. Use mode "patch" to apply targeted find/replace tweaks in '
+      '"edits" and optionally append new developments in "content", or mode '
+      '"append" to add new developments at the end. Untouched chronicle '
+      'history stays intact automatically. Write markdown prose without '
+      'repeating the section heading inside content.';
+
+  /// Canonical heading groups used to adopt seeded sections from merged or
+  /// renamed chronicles into matching user rules in-place without lossy
+  /// LLM rewrites. Earlier entries in each list take precedence when multiple
+  /// rules match the same group.
+  static const List<List<String>> _headingSynonymGroups = [
+    [
+      'key events',
+      'story so far',
+      'summary',
+      'events',
+      'timeline',
+      'chronology',
+      'plot',
+      'plot summary',
+      'story',
+    ],
+    [
+      'characters',
+      'cast',
+      'character profiles',
+      'character bios',
+      'character roster',
+      'npcs',
+      'cast and voices',
+    ],
+    [
+      'relationships and dynamics',
+      'relationships',
+      'dynamics',
+      'bonds',
+    ],
+    [
+      'established lore',
+      'world and setting',
+      'worldbuilding',
+      'world building',
+      'lore',
+      'world',
+      'setting',
+    ],
+    [
+      'unresolved threads',
+      'open threads',
+      'active threads',
+      'plot threads',
+      'threads',
+      'hooks',
+      'mysteries',
+    ],
+  ];
+
+  static const Set<String> _headingStopWords = {
+    'and',
+    'the',
+    'of',
+    'in',
+    'for',
+    'to',
+    'so',
+    'far',
+    'a',
+    'an',
+  };
+
+  /// Adopts seeded sections whose headings come from a merge or older rule
+  /// names (such as "Story So Far" -> "Key Events", "World and Setting" ->
+  /// "Established Lore") by renaming them in-place to the matching unclaimed
+  /// rule's heading.
+  ///
+  /// Preserves 100% of the prior section body verbatim so the rule can apply
+  /// incremental `patch` edits instead of rewriting thousands of words from
+  /// scratch and losing history. Returns a map of old heading to adopted rule
+  /// heading.
+  static Map<String, String> adoptMatchingSections(
+    CompactDocument document,
+    Iterable<CompactRule> rules,
+  ) {
+    final ruleHeadings = <String>[];
+    final seenRuleKeys = <String>{};
+    for (final r in rules) {
+      final h = fallbackHeadingFor(r);
+      final k = h.toLowerCase();
+      if (seenRuleKeys.add(k)) {
+        ruleHeadings.add(h);
+      }
+    }
+
+    final claimedRuleKeys = <String>{
+      for (final s in document.sections)
+        if (seenRuleKeys.contains(s.heading.trim().toLowerCase()))
+          s.heading.trim().toLowerCase(),
+    };
+
+    final adopted = <String, String>{};
+    for (var i = 0; i < document.sections.length; i++) {
+      final section = document.sections[i];
+      final oldHeading = section.heading.trim();
+      final oldKey = oldHeading.toLowerCase();
+      if (seenRuleKeys.contains(oldKey) || section.body.trim().isEmpty) {
+        continue;
+      }
+
+      final match = _matchUnclaimedRuleHeading(
+        oldKey,
+        ruleHeadings,
+        claimedRuleKeys,
+      );
+      if (match == null) continue;
+
+      document.sections[i] = DocumentSection(
+        heading: match,
+        body: section.body,
+      );
+      claimedRuleKeys.add(match.toLowerCase());
+      adopted[oldHeading] = match;
+    }
+    return adopted;
+  }
+
+  static String? _matchUnclaimedRuleHeading(
+    String sectionKey,
+    List<String> ruleHeadings,
+    Set<String> claimedRuleKeys,
+  ) {
+    final unclaimed = [
+      for (final h in ruleHeadings)
+        if (!claimedRuleKeys.contains(h.toLowerCase())) h,
+    ];
+    if (unclaimed.isEmpty) return null;
+
+    // 1. Canonical synonym group match, preferring the highest-priority entry
+    // in the group (for example "Cast" prefers "Characters" over "Cast and
+    // Voices" when both rules exist).
+    for (final group in _headingSynonymGroups) {
+      if (!group.contains(sectionKey)) continue;
+      String? best;
+      var bestRank = group.length;
+      for (final candidate in unclaimed) {
+        final rank = group.indexOf(candidate.toLowerCase());
+        if (rank >= 0 && rank < bestRank) {
+          bestRank = rank;
+          best = candidate;
+        }
+      }
+      if (best != null) return best;
+    }
+
+    // 2. Significant-word overlap fallback when exactly one unclaimed rule
+    // shares a meaningful word with the seeded heading.
+    Set<String> tokens(String s) => RegExp(r'[a-z0-9]+')
+        .allMatches(s.toLowerCase())
+        .map((m) => m[0]!)
+        .where((t) => t.length >= 3 && !_headingStopWords.contains(t))
+        .toSet();
+
+    final sectionTokens = tokens(sectionKey);
+    if (sectionTokens.isEmpty) return null;
+
+    final matches = <String>[];
+    for (final candidate in unclaimed) {
+      if (sectionTokens.intersection(tokens(candidate)).isNotEmpty) {
+        matches.add(candidate);
+      }
+    }
+    return matches.length == 1 ? matches.single : null;
+  }
 
   /// OpenAI-compatible tool spec.
-  static Map<String, dynamic> buildToolSpec() => {
+  ///
+  /// When [incrementalOnly] is true (updating an existing chronicle section),
+  /// restricts `mode` to `patch` and `append` so the model cannot rewrite or
+  /// wipe out prior chronicle history from scratch.
+  static Map<String, dynamic> buildToolSpec({bool incrementalOnly = false}) => {
     'type': 'function',
     'function': {
       'name': toolName,
-      'description': _toolDescription,
+      'description': incrementalOnly
+          ? _incrementalToolDescription
+          : _toolDescription,
       'parameters': {
         'type': 'object',
         'properties': {
@@ -354,33 +754,74 @@ class CompactionService {
             'description':
                 'The section heading to write, for example "Story So Far", '
                 '"Cast", "Relationships" or "Open Threads". Reuse an existing '
-                'heading exactly when revising it.',
-          },
-          'content': {
-            'type': 'string',
-            'description':
-                'The section body as markdown prose. Do not include the '
-                'heading itself.',
+                'heading exactly when updating it.',
           },
           'mode': {
             'type': 'string',
-            'enum': ['replace', 'append', 'remove'],
+            'enum': incrementalOnly
+                ? ['patch', 'append']
+                : ['patch', 'replace', 'append', 'remove'],
+            'description': incrementalOnly
+                ? 'patch to apply targeted find/replace edits and optionally '
+                      'append new entries, or append to add new entries at '
+                      'the end of the existing section.'
+                : 'patch to apply targeted edits and optionally append new '
+                      'entries (preferred when updating an existing chronicle '
+                      'section), replace to write or rewrite a section, append '
+                      'to add to the end, remove to delete it.',
+          },
+          'edits': {
+            'type': 'array',
             'description':
-                'replace to write or rewrite the section, append to extend it, '
-                'remove to delete it.',
+                'Used with mode "patch": targeted find/replace tweaks against '
+                'existing text in the section. Use an empty replace string to '
+                'remove a specific obsolete line.',
+            'items': {
+              'type': 'object',
+              'properties': {
+                'find': {
+                  'type': 'string',
+                  'description':
+                      'Exact existing passage or line(s) in the section to '
+                      'update.',
+                },
+                'replace': {
+                  'type': 'string',
+                  'description':
+                      'Updated text to put in its place (empty string to '
+                      'delete it).',
+                },
+              },
+              'required': ['find', 'replace'],
+            },
+          },
+          'content': {
+            'type': 'string',
+            'description': incrementalOnly
+                ? 'Only NEW markdown prose from the latest transcript to '
+                      'append at the end of the section (optional in patch '
+                      'mode). Do NOT copy existing untouched history here, '
+                      'and do not include the heading itself.'
+                : 'Section body as markdown prose for replace/append, or '
+                      'optional new material to append after applying edits in '
+                      'patch mode. Do not include the heading itself.',
           },
         },
-        'required': ['heading', 'content'],
+        'required': ['heading'],
       },
     },
   };
 
   /// Gemini function declaration. Same tool, uppercase schema types and no
   /// `function` wrapper, matching the split the web search tool already makes.
-  static List<Map<String, dynamic>> buildGeminiFunctionDeclarations() => [
+  static List<Map<String, dynamic>> buildGeminiFunctionDeclarations({
+    bool incrementalOnly = false,
+  }) => [
     {
       'name': toolName,
-      'description': _toolDescription,
+      'description': incrementalOnly
+          ? _incrementalToolDescription
+          : _toolDescription,
       'parameters': {
         'type': 'OBJECT',
         'properties': {
@@ -389,25 +830,66 @@ class CompactionService {
             'description':
                 'The section heading to write, for example "Story So Far", '
                 '"Cast", "Relationships" or "Open Threads". Reuse an existing '
-                'heading exactly when revising it.',
-          },
-          'content': {
-            'type': 'STRING',
-            'description':
-                'The section body as markdown prose. Do not include the '
-                'heading itself.',
+                'heading exactly when updating it.',
           },
           'mode': {
             'type': 'STRING',
+            'description': incrementalOnly
+                ? 'One of patch or append. patch applies targeted find/replace '
+                      'edits and optionally appends new entries; append adds '
+                      'new entries to the end of the existing section.'
+                : 'One of patch, replace, append or remove. patch applies '
+                      'targeted edits and optionally appends new entries '
+                      '(preferred when updating an existing chronicle '
+                      'section), replace writes or rewrites the section, '
+                      'append extends it, remove deletes it.',
+          },
+          'edits': {
+            'type': 'ARRAY',
             'description':
-                'One of replace, append or remove. replace to write or rewrite '
-                'the section, append to extend it, remove to delete it.',
+                'Used with mode "patch": targeted find/replace tweaks against '
+                'existing text in the section. Use an empty replace string to '
+                'remove a specific obsolete line.',
+            'items': {
+              'type': 'OBJECT',
+              'properties': {
+                'find': {
+                  'type': 'STRING',
+                  'description':
+                      'Exact existing passage or line(s) in the section to '
+                      'update.',
+                },
+                'replace': {
+                  'type': 'STRING',
+                  'description':
+                      'Updated text to put in its place (empty string to '
+                      'delete it).',
+                },
+              },
+              'required': ['find', 'replace'],
+            },
+          },
+          'content': {
+            'type': 'STRING',
+            'description': incrementalOnly
+                ? 'Only NEW markdown prose from the latest transcript to '
+                      'append at the end of the section (optional in patch '
+                      'mode). Do NOT copy existing untouched history here, '
+                      'and do not include the heading itself.'
+                : 'Section body as markdown prose for replace/append, or '
+                      'optional new material to append after applying edits in '
+                      'patch mode. Do not include the heading itself.',
           },
         },
-        'required': ['heading', 'content'],
+        'required': ['heading'],
       },
     },
   ];
+
+  static final RegExp _trailingTranscriptHeader = RegExp(
+    r'\s*CONVERSATION TRANSCRIPT:\s*$',
+    caseSensitive: false,
+  );
 
   /// The per-rule prompt: the transcript, the document so far, then the rule's
   /// own instruction.
@@ -429,7 +911,9 @@ class CompactionService {
     required CompactDocument document,
     required String transcript,
     List<String> leftovers = const [],
+    bool asChronicle = false,
   }) {
+    final ownHeading = fallbackHeadingFor(rule);
     final buf = StringBuffer();
     buf.writeln('CONVERSATION TRANSCRIPT:');
     buf.writeln(transcript);
@@ -438,20 +922,41 @@ class CompactionService {
       buf.writeln('DOCUMENT SO FAR:');
       buf.writeln(document.render());
       buf.writeln();
-      buf.writeln(reviseNotice);
+      if (asChronicle) {
+        buf.writeln(reviseNotice);
+        if (document.hasSection(ownHeading)) {
+          buf.writeln(
+            'Your section "$ownHeading" already exists above and is locked to '
+            'incremental updates (mode "patch" or "append"). Do NOT re-output '
+            'untouched existing entries: put only targeted fixes/updates in '
+            '"edits" and only NEW developments from the latest transcript in '
+            '"content". If nothing in "$ownHeading" changed, call mode '
+            '"patch" with empty edits and empty content.',
+          );
+        } else {
+          buf.writeln(
+            'Your section "$ownHeading" does not exist yet. Create it with '
+            'mode "replace" using the transcript above'
+            '${leftovers.isEmpty ? '.' : ' and any relevant leftover sections.'}',
+          );
+        }
+      } else {
+        buf.writeln(simpleContextNotice);
+      }
       buf.writeln();
       if (leftovers.isNotEmpty) {
-        buf.writeln(
-          leftoverNotice(leftovers, ownHeading: fallbackHeadingFor(rule)),
-        );
+        buf.writeln(leftoverNotice(leftovers, ownHeading: ownHeading));
         buf.writeln();
       }
     } else {
       buf.writeln('DOCUMENT SO FAR: (empty, you are the first rule)');
       buf.writeln();
     }
+    final cleanedPrompt = rule.prompt
+        .replaceFirst(_trailingTranscriptHeader, '')
+        .trim();
     buf.writeln('YOUR INSTRUCTION (rule "${rule.name}"):');
-    buf.writeln(rule.prompt.trim());
+    buf.writeln(cleanedPrompt);
     return buf.toString().trimRight();
   }
 

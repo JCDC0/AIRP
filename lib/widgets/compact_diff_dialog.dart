@@ -7,19 +7,25 @@ import '../utils/text_diff.dart';
 
 /// Shows what a compaction changed, old text against new.
 ///
-/// This is how a user can tell a chronicle run that revised the old record
-/// from one that only added to it: an append shows as green lines with
-/// nothing red or edited above them.
-Future<void> showCompactDiff(
+/// When [requireDecision] is true, the dialog stays open until the user chooses
+/// Apply (returns `true`) or Reject (returns `false` after confirming that API
+/// costs for the run were already incurred).
+Future<bool?> showCompactDiff(
   BuildContext context, {
   required String title,
   required String before,
   required String after,
+  bool requireDecision = false,
 }) {
-  return showDialog<void>(
+  return showDialog<bool>(
     context: context,
-    builder: (_) =>
-        CompactDiffDialog(title: title, before: before, after: after),
+    barrierDismissible: !requireDecision,
+    builder: (_) => CompactDiffDialog(
+      title: title,
+      before: before,
+      after: after,
+      requireDecision: requireDecision,
+    ),
   );
 }
 
@@ -27,12 +33,14 @@ class CompactDiffDialog extends StatefulWidget {
   final String title;
   final String before;
   final String after;
+  final bool requireDecision;
 
   const CompactDiffDialog({
     super.key,
     required this.title,
     required this.before,
     required this.after,
+    this.requireDecision = false,
   });
 
   @override
@@ -48,30 +56,97 @@ class _CompactDiffDialogState extends State<CompactDiffDialog> {
 
   static const Color _addColor = Colors.greenAccent;
   static const Color _removeColor = Colors.redAccent;
+  static final RegExp _headingPattern = RegExp(r'^(#{1,6})\s+');
 
-  int _count(DiffLineKind kind) => _lines.where((l) => l.kind == kind).length;
+  static bool _isMeaningful(DiffLine line) => line.text.trim().isNotEmpty;
+
+  static int _headingLevel(String text) {
+    final match = _headingPattern.firstMatch(text.trimLeft());
+    return match == null ? 0 : match.group(1)!.length;
+  }
+
+  int _count(DiffLineKind kind) =>
+      _lines.where((l) => l.kind == kind && _isMeaningful(l)).length;
 
   static int _words(String text) => RegExp(r'\S+').allMatches(text).length;
 
-  /// The lines to show, with a null standing for a run of hidden unchanged
-  /// lines so the reader can see where context was skipped.
-  List<DiffLine?> _visible() {
+  /// Lines to render for the current toggle state.
+  ///
+  /// When Changes only is on, emits only meaningful added, removed, and edited
+  /// lines grouped under their enclosing section headings (never unchanged
+  /// sections and never `···` placeholders). When off, returns the full diff.
+  List<DiffLine> _visible() {
     if (!_changesOnly) return _lines;
-    final out = <DiffLine?>[];
+    final out = <DiffLine>[];
+    final pendingHeadings = <(int level, DiffLine line)>[];
     for (final line in _lines) {
-      if (line.kind != DiffLineKind.same) {
-        out.add(line);
-      } else if (line.text.trim().startsWith('#')) {
-        // Section headings stay, so each change reads under its section.
-        out.add(line);
-      } else if (out.isNotEmpty && out.last != null) {
-        out.add(null);
+      if (!_isMeaningful(line)) continue;
+      final level = _headingLevel(line.text);
+      if (line.kind == DiffLineKind.same) {
+        if (level > 0) {
+          while (pendingHeadings.isNotEmpty &&
+              pendingHeadings.last.$1 >= level) {
+            pendingHeadings.removeLast();
+          }
+          pendingHeadings.add((level, line));
+        }
+        continue;
       }
-    }
-    while (out.isNotEmpty && out.last == null) {
-      out.removeLast();
+      if (level > 0) {
+        while (pendingHeadings.isNotEmpty && pendingHeadings.last.$1 >= level) {
+          pendingHeadings.removeLast();
+        }
+      }
+      for (final h in pendingHeadings) {
+        out.add(h.$2);
+      }
+      pendingHeadings.clear();
+      out.add(line);
     }
     return out;
+  }
+
+  Future<void> _confirmReject(
+    BuildContext context,
+    ThemeProvider theme,
+    double fs,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('compact_diff_reject_warning'),
+        backgroundColor: theme.scaffoldBackgroundColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: theme.borderColor),
+        ),
+        title: Text(
+          'Reject compaction changes?',
+          style: TextStyle(color: theme.textColor, fontSize: fs + 2),
+        ),
+        content: Text(
+          'This ignores and discards the compaction result, leaving your '
+          'current conversation unchanged. API token costs for this compaction '
+          'run have already been incurred and cannot be refunded.',
+          style: TextStyle(color: theme.subtitleColor, fontSize: fs - 1),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text('Cancel', style: TextStyle(fontSize: fs - 1)),
+          ),
+          FilledButton(
+            key: const Key('compact_diff_confirm_reject'),
+            style: FilledButton.styleFrom(backgroundColor: _removeColor),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text('Reject', style: TextStyle(fontSize: fs - 1)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && context.mounted) {
+      Navigator.of(context).pop(false);
+    }
   }
 
   @override
@@ -84,8 +159,12 @@ class _CompactDiffDialogState extends State<CompactDiffDialog> {
     final changed = _count(DiffLineKind.changed);
     final removed = _count(DiffLineKind.removed);
     final nothingChanged = added + changed + removed == 0;
+    final beforeWords = _words(widget.before);
+    final afterWords = _words(widget.after);
+    final heavyShrink =
+        beforeWords >= 50 && afterWords < (beforeWords * 0.7).floor();
 
-    return Dialog(
+    final dialog = Dialog(
       key: const Key('compact_diff_dialog'),
       insetPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 24),
       backgroundColor: theme.scaffoldBackgroundColor,
@@ -115,13 +194,23 @@ class _CompactDiffDialogState extends State<CompactDiffDialog> {
                 _chip('~$changed edited', Colors.amberAccent, theme, fs),
                 _chip('-$removed removed', _removeColor, theme, fs),
                 _chip(
-                  '${_words(widget.before)} → ${_words(widget.after)} words',
+                  '$beforeWords → $afterWords words',
                   theme.subtitleColor,
                   theme,
                   fs,
                 ),
               ],
             ),
+            if (heavyShrink)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'Large reduction detected ($beforeWords to $afterWords '
+                  'words). Review carefully before applying, or reject to keep '
+                  'the original.',
+                  style: TextStyle(color: _removeColor, fontSize: fs - 2),
+                ),
+              ),
             if (widget.before.trim().isNotEmpty &&
                 changed + removed == 0 &&
                 added > 0)
@@ -162,17 +251,41 @@ class _CompactDiffDialogState extends State<CompactDiffDialog> {
                       itemBuilder: (_, i) => _line(visible[i], theme, fs),
                     ),
             ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: Text('Close', style: TextStyle(fontSize: fs)),
+            if (widget.requireDecision)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    key: const Key('compact_diff_reject'),
+                    onPressed: () => _confirmReject(context, theme, fs),
+                    child: Text(
+                      'Reject',
+                      style: TextStyle(color: _removeColor, fontSize: fs),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const Key('compact_diff_apply'),
+                    onPressed: () => Navigator.of(context).pop(true),
+                    child: Text('Apply', style: TextStyle(fontSize: fs)),
+                  ),
+                ],
+              )
+            else
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: Text('Close', style: TextStyle(fontSize: fs)),
+                ),
               ),
-            ),
           ],
         ),
       ),
     );
+
+    if (!widget.requireDecision) return dialog;
+    return PopScope(canPop: false, child: dialog);
   }
 
   Widget _chip(String text, Color color, ThemeProvider theme, double fs) {
@@ -189,18 +302,12 @@ class _CompactDiffDialogState extends State<CompactDiffDialog> {
     );
   }
 
-  Widget _line(DiffLine? line, ThemeProvider theme, double fs) {
+  Widget _line(DiffLine line, ThemeProvider theme, double fs) {
     final base = TextStyle(
       color: theme.textColor,
       fontSize: fs - 1,
       height: 1.35,
     );
-    if (line == null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        child: Text('···', style: base.copyWith(color: theme.subtitleColor)),
-      );
-    }
     if (line.text.trim().isEmpty) return const SizedBox(height: 6);
 
     final (Color? tint, String mark) = switch (line.kind) {

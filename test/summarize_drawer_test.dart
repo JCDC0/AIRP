@@ -334,4 +334,34 @@ void main() {
     expect(stored!.first.name, 'Key Events');
     expect(stored.first.prompt, 'Write the chronology.');
   });
+
+  testWidgets('Review before applying toggle defaults on and persists', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 2000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(_buildTestApp(ChatProvider()));
+    await tester.pumpAndSettle();
+
+    final toggle = find.byKey(const Key('review_before_apply_switch'));
+    await tester.scrollUntilVisible(
+      toggle,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool(SummarizeDefaults.prefReviewBeforeApply), isFalse);
+  });
 }

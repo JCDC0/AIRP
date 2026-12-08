@@ -2114,6 +2114,57 @@ class ChatProvider extends ChangeNotifier {
   String lastCompactBefore = '';
   String lastCompactAfter = '';
 
+  _PendingCompaction? _pendingCompaction;
+
+  /// Whether a completed compaction is waiting for the user to accept or
+  /// reject it in the diff dialog before saving and branching.
+  bool get hasPendingCompaction => _pendingCompaction != null;
+
+  /// Applies the staged compaction result, saving and switching to the new
+  /// branch. Returns false if nothing is staged.
+  Future<bool> commitPendingCompaction() async {
+    final pending = _pendingCompaction;
+    if (pending == null) return false;
+    _pendingCompaction = null;
+    await _commitCompaction(pending);
+    return true;
+  }
+
+  /// Discards the staged compaction result without changing or branching the
+  /// current conversation.
+  void discardPendingCompaction() {
+    if (_pendingCompaction == null) return;
+    _pendingCompaction = null;
+    notifyListeners();
+  }
+
+  Future<void> _commitCompaction(_PendingCompaction pending) async {
+    // A chronicle run leaves the source conversation exactly as it was.
+    // It used to overwrite the chronicle there in place, which destroyed the
+    // generation the new one was built from: the drawer's chronicle list is
+    // derived from the saved conversations, so that previous generation
+    // existed nowhere else and there was no way back to it. The branch is
+    // where the new chronicle lives.
+    final List<ChatMessage> blocks;
+    if (pending.asChronicle) {
+      blocks = collectTrailingMessages(_messages, pending.blockCount);
+    } else {
+      _messages.add(pending.block);
+      notifyListeners();
+      await autoSaveCurrentSession();
+      blocks = collectTrailingMessages(
+        _messages.sublist(0, _messages.length - 1),
+        pending.blockCount,
+      );
+    }
+
+    _pointAtChronicle = pending.asChronicle;
+    _branchInto([
+      pending.block.copyWith(clearContentNotifier: true),
+      ...blocks,
+    ], pending.branchTitle);
+  }
+
   /// Runs [rules] in order against one shared document and branches the result
   /// as a single combined block.
   ///
@@ -2123,18 +2174,24 @@ class ChatProvider extends ChangeNotifier {
   /// another disconnected answer. A rule that answers with prose instead of
   /// calling the tool is filed under its own name rather than dropped.
   ///
+  /// When [deferCommit] is true, the completed result is staged until the
+  /// caller invokes [commitPendingCompaction] or [discardPendingCompaction],
+  /// letting the user review and reject changes before the conversation is
+  /// modified or branched.
+  ///
   /// Returns `null` on success or an error string.
   Future<String?> compactWithRules({
     int? blockCount,
     required List<CompactRule> rules,
     bool asChronicle = false,
+    bool deferCommit = false,
   }) async {
     if (_messages.isEmpty) {
-      return "Nothing to compact — the conversation is empty.";
+      return "Nothing to compact: the conversation is empty.";
     }
     final active = rules.where((r) => r.enabled && r.prompt.trim().isNotEmpty);
     if (active.isEmpty) {
-      return "No enabled rules — add a rule with a prompt.";
+      return "No enabled rules: add a rule with a prompt.";
     }
     final int n = (blockCount ?? SummarizeDefaults.defaultBlocks).clamp(
       SummarizeDefaults.minBlocks,
@@ -2143,21 +2200,26 @@ class ChatProvider extends ChangeNotifier {
 
     final transcript = _buildTranscript();
     if (transcript.isEmpty) {
-      return "Nothing to compact — no message text found.";
+      return "Nothing to compact: no message text found.";
     }
     if (isCompacting) return "A compaction is already running.";
 
-    // Seed from the existing chronicle so a chronicle run revises the standing
+    // Seed from the existing chronicle so a chronicle run updates the standing
     // document instead of starting over.
     final existing = currentChronicle;
     var document = (asChronicle && existing != null)
         ? CompactDocument.parse(_chronicleBody(existing))
         : CompactDocument();
     final before = document.render();
-    // Sections from a merge or from renamed rules that no rule will replace.
-    // Each rule folds in what belongs to it; they are deleted at the end.
+    if (asChronicle && !document.isEmpty) {
+      // Adopt merged or older-format headings into matching user rules in-place
+      // so prior history survives verbatim and can be patched incrementally.
+      CompactionService.adoptMatchingSections(document, rules);
+    }
+    // Remaining sections that still match no rule are folded in and retired.
     final leftovers = CompactionService.leftoverSections(document, rules);
 
+    _pendingCompaction = null;
     _compactCancel = Completer<void>();
     _nonStreamingLoading = true;
     _compactDocumentOverride = null;
@@ -2166,12 +2228,18 @@ class ChatProvider extends ChangeNotifier {
     _setCompactProgress('Starting', 0, ruleList.length);
 
     try {
+      final systemInstruction = CompactionService.systemInstructionFor(
+        asChronicle: asChronicle,
+      );
       for (var i = 0; i < ruleList.length; i++) {
         final rule = ruleList[i];
         _setCompactProgress(rule.name, i + 1, ruleList.length);
 
         document = documentForNextRule(document, _compactDocumentOverride);
         _compactDocumentOverride = null;
+
+        final ownHeading = CompactionService.fallbackHeadingFor(rule);
+        final incrementalOnly = asChronicle && document.hasSection(ownHeading);
 
         final det = await _unlessStopped(
           _oneShotDetect(
@@ -2180,11 +2248,15 @@ class ChatProvider extends ChangeNotifier {
               document: document,
               transcript: transcript,
               leftovers: leftovers,
+              asChronicle: asChronicle,
             ),
-            systemInstruction: CompactionService.systemInstruction,
-            tools: [CompactionService.buildToolSpec()],
-            geminiDeclarations:
-                CompactionService.buildGeminiFunctionDeclarations(),
+            systemInstruction: systemInstruction,
+            tools: [
+              CompactionService.buildToolSpec(incrementalOnly: incrementalOnly),
+            ],
+            geminiDeclarations: CompactionService.buildGeminiFunctionDeclarations(
+              incrementalOnly: incrementalOnly,
+            ),
           ),
         );
 
@@ -2198,19 +2270,24 @@ class ChatProvider extends ChangeNotifier {
           applied =
               document.applyToolArguments(
                 det.toolArguments,
-                ownHeading: CompactionService.fallbackHeadingFor(rule),
+                ownHeading: ownHeading,
                 retiring: leftovers,
+                disallowReplace: incrementalOnly,
               ) !=
               null;
         }
         if (!applied) {
           // The model answered in prose, or sent an unusable tool payload. It
-          // still did the work, so keep it under the rule's own heading.
+          // still did the work, so keep it under the rule's own heading; never
+          // overwrite an existing chronicle section with a prose fallback.
           final text = ChatMessage.sanitizeForContext(det.text).trim();
           if (text.isNotEmpty) {
             document.applyEdit(
-              heading: CompactionService.fallbackHeadingFor(rule),
+              heading: ownHeading,
               content: text,
+              mode: incrementalOnly
+                  ? DocumentEditMode.append
+                  : DocumentEditMode.replace,
             );
           }
         }
@@ -2220,10 +2297,10 @@ class ChatProvider extends ChangeNotifier {
 
       // Only an edit made during the last rule is still pending here;
       // earlier ones were folded in as each later rule started.
-      final pending = _compactDocumentOverride;
-      final result = pending == null
+      final pendingEdit = _compactDocumentOverride;
+      final result = pendingEdit == null
           ? document
-          : CompactDocument.parse(pending);
+          : CompactDocument.parse(pendingEdit);
       for (final heading in leftovers) {
         result.applyEdit(
           heading: heading,
@@ -2248,35 +2325,23 @@ class ChatProvider extends ChangeNotifier {
         modelName: activeModelId,
         isChronicle: asChronicle,
       );
-
-      // A chronicle run leaves the source conversation exactly as it was.
-      // It used to overwrite the chronicle there in place, which destroyed the
-      // generation the new one was built from: the drawer's chronicle list is
-      // derived from the saved conversations, so that previous generation
-      // existed nowhere else and there was no way back to it. The branch is
-      // where the new chronicle lives.
-      final List<ChatMessage> blocks;
-      if (asChronicle) {
-        blocks = collectTrailingMessages(_messages, n);
-      } else {
-        _messages.add(block);
-        notifyListeners();
-        await autoSaveCurrentSession();
-        blocks = collectTrailingMessages(
-          _messages.sublist(0, _messages.length - 1),
-          n,
-        );
-      }
-
-      _pointAtChronicle = asChronicle;
-      _branchInto(
-        [block.copyWith(clearContentNotifier: true), ...blocks],
-        asChronicle
-            ? _chronicleBranchTitle()
-            : (_currentTitle.isEmpty
-                  ? "Compacted Conversation"
-                  : "Compact of $_currentTitle"),
+      final branchTitle = asChronicle
+          ? _chronicleBranchTitle()
+          : (_currentTitle.isEmpty
+                ? "Compacted Conversation"
+                : "Compact of $_currentTitle");
+      final staged = _PendingCompaction(
+        block: block,
+        asChronicle: asChronicle,
+        blockCount: n,
+        branchTitle: branchTitle,
       );
+
+      if (deferCommit) {
+        _pendingCompaction = staged;
+      } else {
+        await _commitCompaction(staged);
+      }
       return null;
     } catch (e) {
       return "Compaction failed: $e";
@@ -3159,5 +3224,20 @@ class _WebSearchLoopResult {
     this.searchedQueries = const [],
     this.error,
     this.reasoningRecovered = false,
+  });
+}
+
+/// Staged result of a completed compaction waiting for Accept or Reject.
+class _PendingCompaction {
+  final ChatMessage block;
+  final bool asChronicle;
+  final int blockCount;
+  final String branchTitle;
+
+  const _PendingCompaction({
+    required this.block,
+    required this.asChronicle,
+    required this.blockCount,
+    required this.branchTitle,
   });
 }

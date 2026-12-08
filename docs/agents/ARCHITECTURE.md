@@ -1,15 +1,34 @@
-# AIRP Agent Guide
+# AIRP Code Bible & Agent Guide
 
-Canonical instructions for any LLM or coding agent working in this repository.
-The root `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` are thin pointers to this file,
-so tool-specific entry points stay auto-discoverable while the content lives in
-one place. Edit this file, not the pointers.
+Canonical technical reference ("code bible") for any LLM or coding agent working
+in this repository. The root `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` are thin
+pointers to this file, so tool-specific entry points stay auto-discoverable
+while engineering truth lives in one place. Edit this file, not the pointers.
+Keep `README.md` user-facing; put architecture, wire formats, invariants, and
+agent pitfalls here.
 
 AIRP is a highly customizable, privacy-focused AI chat client built with Flutter.
 It is a unified interface for multiple AI providers (Gemini, OpenRouter, NVIDIA,
 Ollama, and others) with a focus on roleplay features and modular architecture.
 
-Current version: `0.8.3.10` (`pubspec.yaml` `0.8.3+29`). Target: `0.8.3` release.
+Current version: `0.8.3.11` (`pubspec.yaml` `0.8.3+30`). Target: `0.8.3` release.
+
+**Quick map:** [Project overview](#project-overview) |
+[Building and running](#building-and-running) |
+[Development conventions](#development-conventions) |
+[Providers](#providers) |
+[Reasoning / thinking handling](#reasoning--thinking-handling) |
+[Generation parameters](#generation-parameters) |
+[Service tiers](#service-tiers) |
+[Stream Replies](#stream-replies) |
+[Compaction and the chronicle](#compaction-and-the-chronicle) |
+[Character cards, backups, config packs, and updates](#character-cards-backups-config-packs-and-updates) |
+[Fonts](#fonts) |
+[Markdown colours](#markdown-colours) |
+[Token accounting](#token-accounting) |
+[Lore recognition](#lore-recognition-formerly-the-lorebook) |
+[Key files](#key-files) |
+[Open work](#open-work)
 
 ## Project overview
 
@@ -19,7 +38,7 @@ Current version: `0.8.3.10` (`pubspec.yaml` `0.8.3+29`). Target: `0.8.3` release
     real caller disappeared. An SDK concatenates Gemini's `thought` parts into
     the answer text, which is exactly the boundary reasoning display needs.
 *   **Orchestration:** `ChatProvider` is the central state hub
-    (`lib/providers/chat_provider.dart`, ~2,500 lines).
+    (`lib/providers/chat_provider.dart`, ~3,200 lines).
 *   **Services:**
     *   `PromptPipelineService`: stateless prompt assembly (pure functions).
     *   `ChatApiService`: low-level API communication (Gemini raw REST and
@@ -29,8 +48,14 @@ Current version: `0.8.3.10` (`pubspec.yaml` `0.8.3+29`). Target: `0.8.3` release
     *   `StreamingCoordinatorService`: owns active stream subscriptions across sessions.
     *   `ModelRegistryService`: provider-specific model discovery and metadata.
     *   `ApiKeyService`: secure storage for API credentials with legacy migration.
+    *   `CompactionService`: rule-driven shared compaction document, section adoption,
+        `edit_document` tool schemas (`patch`/`replace`/`append`/`remove`), and
+        Simple vs Chronicle prompt assembly.
     *   `ConfigPackService`: named settings bundles, SillyTavern preset import.
+    *   `CharacterCardService`: SillyTavern V2/V3 PNG (`tEXt`/`iTXt`) and JSON import/export.
     *   `LorebookService`: current-input lore recognition. See "Lore recognition" below.
+    *   `LibraryService`: `.airp` backup export/import whitelist and merging.
+    *   `WebSearchService`: BYOK web search across 6 backends.
     *   `UpdateService`: GitHub Releases version check, APK download, native installer trigger.
 *   **Persistence:** `shared_preferences` for settings AND sessions. Sessions are a
     single JSON string under the `airp_sessions` key, not separate files.
@@ -40,7 +65,7 @@ Current version: `0.8.3.10` (`pubspec.yaml` `0.8.3+29`). Target: `0.8.3` release
 
 *   **Install dependencies:** `flutter pub get`
 *   **Run:** `flutter run` (Android, iOS, Web, Windows, macOS, Linux)
-*   **Test:** `flutter test` (479 tests, all passing)
+*   **Test:** `flutter test` (498 tests, all passing)
 *   **Analyze:** `flutter analyze` (clean)
 *   **Release APK:** `flutter build apk --release`
 
@@ -290,6 +315,18 @@ request formats live in `AiProviderStrategy.applyReasoningEffort()`:
 
 Per provider, verified against vendor docs in `0.7.30.1`:
 
+| Provider | Wire field(s) sent | Behavior / ladder |
+|---|---|---|
+| Gemini / Gemma | `generationConfig.thinkingConfig` (`thinkingLevel` on Gemini 3+, `thinkingBudget` on Gemini 2.x, plus `includeThoughts`) | Never sends `reasoning_effort`; omitted completely when reasoning is off. |
+| OpenRouter | `reasoning_effort`, plus `reasoning: {effort}` for `Max` (`xhigh`) | Omitted when disabled. |
+| NanoGPT | `reasoning_effort` (`none` through `xhigh`) | Sent always. |
+| NVIDIA NIM | `reasoning_effort` (`low`, `medium`, `high` only) | Rejects `xhigh` with 400; Nemotron system-prompt toggle intentionally omitted. |
+| DeepSeek | `thinking: {type: enabled\|disabled}` plus `reasoning_effort` (`low`, `high`, `max`) | Defaults on at `high`; no `medium` level. |
+| Ollama | `reasoning_effort` (`none`, `low`, `medium`, `high`, `max`) | Sent always; maps onto native `think`; rejects `xhigh`. |
+| OpenAI Compatible / Local | `reasoning_effort` | Omitted when disabled (endpoint cannot be introspected). |
+
+Detailed notes:
+
 *   **Gemini / Gemma** do NOT use `reasoning_effort`. Reasoning is requested via
     `generationConfig.thinkingConfig`, built by
     `ChatApiService.buildGeminiThinkingConfig`. Gemini 3+ takes a
@@ -332,7 +369,7 @@ When BYOK web search is on, OpenAI-compatible providers go through
 a STREAMED request and the response is classified from its first deltas. Tool
 call fragments mean search; content or reasoning means the model answered and the
 live socket is handed to `StreamingCoordinatorService` unchanged. Do not put a
-non-streaming round back in front of this â€” that is what made reasoning stop
+non-streaming round back in front of this: that is what made reasoning stop
 streaming whenever web search was enabled. Gemini still uses non-streamed
 detection (`performGeminiFunctionDetection`), which splits `thought: true` parts
 out via `splitGeminiThoughtParts`.
@@ -446,16 +483,26 @@ there is one entry point.
     for another full copy of the transcript. AIRP sends no `cache_control`
     markers, so prefix order is the whole mechanism. Guarded by
     `test/compaction_service_test.dart`.
-*   **A non-empty document gets `CompactionService.reviseNotice`**, between
-    the document and the transcript. A chronicle run seeds the document from
-    the standing chronicle and then hands the model a transcript of only the
-    NEW messages, because `_buildTranscript` excludes the chronicle itself.
-    Without that notice the obvious move is to append the new events to a
-    section that already reads as finished, so the chronicle grew on every run
-    and nothing already in it was revisited or condensed, which is the whole
-    point of seeding. The system instruction and the tool description both say
-    replace is the norm and append is only for a section another rule owns.
-    Guarded by `test/compaction_service_test.dart`.
+*   **Chronicle runs adopt matching headings in-place and lock existing sections
+    to incremental updates.** `CompactionService.adoptMatchingSections` renames
+    seeded sections from merged or older chronicles (such as `Story So Far` ->
+    `Key Events`, `Cast` -> `Characters`, `Relationships` -> `Relationships and
+    Dynamics`, `World and Setting` -> `Established Lore`, `Open Threads` ->
+    `Unresolved Threads`) in-place before any rule runs, preserving 100% of
+    prior history verbatim instead of flagging them as leftovers to rewrite and
+    delete. `CompactionService.systemInstructionFor(asChronicle:)` splits Simple
+    Compact from Compact to Chronicle; Chronicle mode uses
+    `chronicleSystemInstruction` and `reviseNotice` (Simple mode gets
+    `simpleContextNotice`). Whenever a Chronicle rule's section already exists,
+    `buildToolSpec(incrementalOnly: true)` and
+    `buildGeminiFunctionDeclarations(incrementalOnly: true)` restrict `mode` to
+    `patch` (`edits: [{find, replace}]` with exact, trimmed-line, and
+    collapsed-whitespace fallbacks plus optional appended `content`) and
+    `append`, `applyToolArguments(disallowReplace: true)` refuses destructive
+    replacements that shrink an existing section, and prose fallbacks append
+    instead of overwriting. `buildRulePrompt` strips legacy trailing
+    `CONVERSATION TRANSCRIPT:` headers from rule prompts. Guarded by
+    `test/compaction_service_test.dart` and `test/compaction_run_test.dart`.
 *   A rule that answers in prose rather than calling the tool is filed under
     its own name, not dropped. Do not make a tool call mandatory: three of the
     eight providers point at endpoints AIRP cannot introspect.
@@ -500,13 +547,24 @@ there is one entry point.
     drawer's run button, which becomes Stop. The request in flight is raced
     against the cancel (`_unlessStopped`) and its answer discarded; the
     provider still bills it. Nothing is branched or saved after a stop.
-*   **Every successful compaction opens a diff.** `lastCompactBefore` is the
-    seed document rendered by `CompactDocument.render`, `lastCompactAfter` the
-    result, and `CompactDiffDialog` shows them through `TextDiff`
+*   **Every successful compaction opens a diff, and can be reviewed before
+    applying.** `lastCompactBefore` is the seed document rendered by
+    `CompactDocument.render`, `lastCompactAfter` the result, and
+    `CompactDiffDialog` shows them through `TextDiff`
     (`lib/utils/text_diff.dart`, a line LCS with a word diff inside lines it
-    pairs as edits). A seeded run that only added lines is called out in the
-    popup, because that is exactly the failure this section keeps describing.
-    Merges have no earlier version and show none.
+    pairs as edits). When `Changes only` is on, it shows only non-blank added,
+    removed, and edited lines under their enclosing headings (omitting unchanged
+    sections and `···` ellipsis placeholders); when off, it shows the full
+    content. Blank-line shifts are excluded from the `+`/`-` chip counts. A
+    seeded run that only added lines is called out, and a large word-count drop
+    (>=50 words before and >30% shrink) raises a reduction warning. With the
+    Summarize drawer's persisted `Review before applying` switch on (default,
+    `airp_summarize_review_before_apply`), `compactWithRules(deferCommit: true)`
+    stages the result until the user taps **Apply** (`commitPendingCompaction`)
+    or **Reject** (`discardPendingCompaction`, gated by a confirmation dialog
+    warning that API token costs for the run have already been incurred).
+    Merges have no earlier version and show none. Guarded by
+    `test/compact_diff_dialog_test.dart` and `test/compaction_run_test.dart`.
 *   **View Chronicle** is inside the Summarize / Context drawer for
     conversations with a pinned chronicle. It closes the drawer and calls
     `ChatMessagesList.pointAtChronicle` to scroll to the top and flash the
@@ -695,16 +753,49 @@ guards this.
 `collectDepthEntries` now handles only the character card's `depthPromptText` and
 `postHistoryInstructions`.
 
+## Character cards, backups, config packs, and updates
+
+*   **Character cards (V2 & V3):** `CharacterCardService` parses PNG (`tEXt`/`iTXt`
+    chunks) and JSON cards, flattening V3 wrapper schemas back into V2 fields so
+    existing prompt assembly and lorebooks never break, and exports using
+    `kCharacterCardV3Schema`. Embedded `character_book` entries load read-only
+    under Character Card > World Lore.
+*   **Config Packs:** `ConfigPackService` (`airp_config_packs`) snapshots every
+    settings-drawer bucket (`chat`, `settings`, `theme`, `vfx`, `scale`) and
+    deliberately strips `sessions` and API keys. SillyTavern Chat-Completion
+    presets (`sourceFormat: 'sillytavern'`) are import-only.
+*   **`.airp` Library backups:** Exported from the Library panel's Snapshots tab
+    (conversations-only) and merged on import via `LibraryService.importLibrary`
+    (sessions by ID, system prompts by title). Any new persisted settings key
+    that should survive backup import must be added to `importLibrary`'s
+    whitelist.
+*   **In-app Android updater:** `UpdateService` and `UpdateProvider` check
+    `https://api.github.com/repos/JCDC0/AIRP/releases/latest` (24-hour throttle
+    under `airp_update_last_check`, skip state under `airp_update_skipped_version`),
+    stream the APK to `getTemporaryDirectory()`, and launch Android's package
+    installer over the `com.airp/updater` `MethodChannel` in `MainActivity.kt`
+    using `FileProvider` (`file_paths.xml`).
+*   **Visual effects & CRT:** Particles run on a single `Ticker` and single
+    `Canvas.drawAtlas` call drawing a deterministic prefix of a fixed-seed pool
+    (sliders are percentages of the max pool so raising them adds particles
+    without reseeding). `CrtScreen` (`_RenderCrtEffect`) rasterizes the chat
+    surface into a detached `OffsetLayer` each frame through `shaders/crt.frag`,
+    falling back cleanly if the shader cannot compile.
+
 ## Key files
 
-*   `lib/main.dart`: entry point and Provider setup.
-*   `lib/providers/chat_provider.dart`: main state and orchestration.
-*   `lib/services/chat_api_service.dart`: raw Gemini REST + OpenAI-compatible streaming.
+*   `lib/main.dart`: entry point, Provider setup, and lifecycle flush observer.
+*   `lib/providers/chat_provider.dart`: main state, send path, compaction, and session orchestration.
+*   `lib/services/chat_api_service.dart`: raw Gemini REST + OpenAI-compatible streaming and tool detection.
+*   `lib/services/compaction_service.dart`: shared `CompactDocument`, section adoption, `patch` tool specs, and rule prompts.
 *   `lib/services/prompt_pipeline_service.dart`: prompt engineering core.
 *   `lib/services/strategies/`: strategy implementations per provider.
 *   `lib/services/model_registry_service.dart`: model discovery, caching, fetch errors.
-*   `lib/models/`: data models for chat, lorebooks, and character cards.
+*   `lib/widgets/summarize_drawer.dart` and `lib/widgets/compact_diff_dialog.dart`: compaction rules UI, review/reject diff popup.
+*   `lib/utils/text_diff.dart`: line LCS and word-level diff engine.
+*   `lib/models/`: data models for chat, lorebooks, character cards, and config packs.
 *   `lib/utils/constants.dart`: pref keys, base URLs, defaults, asset lists.
+*   `docs/design/CHRONICLE-COMPACTION.md`: original Chronicle design notes and data-safety invariants.
 
 ## Open work
 

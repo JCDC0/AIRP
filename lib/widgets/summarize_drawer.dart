@@ -62,6 +62,7 @@ class _SummarizeDrawerState extends State<SummarizeDrawer> {
   int _blockCount = SummarizeDefaults.defaultBlocks;
   String _mode = SummarizeDefaults.modeSimple;
   bool _showLiveDocument = true;
+  bool _reviewBeforeApply = true;
   bool _compressing = false;
   String? _status;
   bool _loaded = false;
@@ -104,6 +105,8 @@ class _SummarizeDrawerState extends State<SummarizeDrawer> {
           SummarizeDefaults.modeSimple;
       _showLiveDocument =
           prefs.getBool(SummarizeDefaults.prefShowLiveDocument) ?? true;
+      _reviewBeforeApply =
+          prefs.getBool(SummarizeDefaults.prefReviewBeforeApply) ?? true;
       _loaded = true;
     });
   }
@@ -139,6 +142,11 @@ class _SummarizeDrawerState extends State<SummarizeDrawer> {
   Future<void> _saveShowLiveDocument(bool v) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(SummarizeDefaults.prefShowLiveDocument, v);
+  }
+
+  Future<void> _saveReviewBeforeApply(bool v) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(SummarizeDefaults.prefReviewBeforeApply, v);
   }
 
   void _addRule() {
@@ -226,7 +234,7 @@ class _SummarizeDrawerState extends State<SummarizeDrawer> {
   Future<void> _runCompact() async {
     final chat = Provider.of<ChatProvider>(context, listen: false);
     if (chat.messages.isEmpty) {
-      setState(() => _status = "Nothing to compact — chat is empty.");
+      setState(() => _status = "Nothing to compact: chat is empty.");
       return;
     }
     setState(() {
@@ -234,25 +242,58 @@ class _SummarizeDrawerState extends State<SummarizeDrawer> {
       _status = null;
     });
     try {
+      final review = _reviewBeforeApply;
       final err = await chat.compactWithRules(
         blockCount: _blockCount,
         rules: _rules,
         asChronicle: _isChronicleMode,
+        deferCommit: review,
       );
       if (!mounted) return;
       if (err == null) {
-        setState(
-          () => _status = _isChronicleMode
-              ? "Chronicle updated. Switched to new conversation."
-              : "Compacted. Switched to new conversation.",
-        );
         widget.onClose?.call();
-        await showCompactDiff(
-          context,
-          title: _isChronicleMode ? "Chronicle changes" : "Compaction result",
-          before: chat.lastCompactBefore,
-          after: chat.lastCompactAfter,
-        );
+        if (review) {
+          final accepted = await showCompactDiff(
+            context,
+            title: _isChronicleMode
+                ? "Chronicle changes"
+                : "Compaction result",
+            before: chat.lastCompactBefore,
+            after: chat.lastCompactAfter,
+            requireDecision: true,
+          );
+          if (!mounted) return;
+          if (accepted == true) {
+            await chat.commitPendingCompaction();
+            if (!mounted) return;
+            setState(
+              () => _status = _isChronicleMode
+                  ? "Chronicle updated. Switched to new conversation."
+                  : "Compacted. Switched to new conversation.",
+            );
+          } else {
+            chat.discardPendingCompaction();
+            setState(
+              () => _status =
+                  "Compaction changes rejected. Original conversation kept "
+                  "(API costs already incurred).",
+            );
+          }
+        } else {
+          setState(
+            () => _status = _isChronicleMode
+                ? "Chronicle updated. Switched to new conversation."
+                : "Compacted. Switched to new conversation.",
+          );
+          await showCompactDiff(
+            context,
+            title: _isChronicleMode
+                ? "Chronicle changes"
+                : "Compaction result",
+            before: chat.lastCompactBefore,
+            after: chat.lastCompactAfter,
+          );
+        }
       } else {
         setState(() => _status = err);
       }
@@ -404,6 +445,34 @@ class _SummarizeDrawerState extends State<SummarizeDrawer> {
                             setState(() => _showLiveDocument = v);
                             _saveShowLiveDocument(v);
                           },
+                        ),
+                        SwitchListTile(
+                          key: const Key('review_before_apply_switch'),
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          value: _reviewBeforeApply,
+                          title: Text(
+                            "Review before applying",
+                            style: TextStyle(
+                              color: theme.subtitleColor,
+                              fontWeight: FontWeight.bold,
+                              fontSize: scale.systemFontSize,
+                            ),
+                          ),
+                          subtitle: Text(
+                            "Inspect changes and accept or reject before "
+                            "saving. Rejected runs still incur API costs.",
+                            style: TextStyle(
+                              color: theme.subtitleColor,
+                              fontSize: scale.systemFontSize - 3,
+                            ),
+                          ),
+                          onChanged: _compressing
+                              ? null
+                              : (v) {
+                                  setState(() => _reviewBeforeApply = v);
+                                  _saveReviewBeforeApply(v);
+                                },
                         ),
                         const SizedBox(height: 8),
                         if (_status != null)

@@ -360,8 +360,8 @@ void main() {
     });
   });
 
-  group('a non-empty document asks for a rewrite, not an append', () {
-    test('the revise notice appears once the document has content', () {
+  group('chronicle mode preserves history and separates from simple mode', () {
+    test('chronicle mode uses reviseNotice and preservation guidance', () {
       final doc = CompactDocument()
         ..applyEdit(heading: 'Key Events', content: 'Day 1. Arrived.');
 
@@ -369,27 +369,50 @@ void main() {
         rule: CompactRule(id: 'a', name: 'Key Events', prompt: 'chronology'),
         document: doc,
         transcript: 'User: hi.',
+        asChronicle: true,
       );
 
-      // A chronicle run seeds the document from the standing chronicle and
-      // then shows only the new messages, so without this the model appends
-      // to a section that already looks finished and nothing is ever
-      // condensed.
       expect(prompt.contains(CompactionService.reviseNotice), isTrue);
+      expect(prompt, contains('Your section "Key Events" already exists'));
+      expect(prompt, contains('mode "patch"'));
+      expect(
+        CompactionService.systemInstructionFor(asChronicle: true),
+        CompactionService.chronicleSystemInstruction,
+      );
+      expect(
+        CompactionService.systemInstructionFor(asChronicle: false),
+        CompactionService.systemInstruction,
+      );
     });
 
-    test('it is absent for the first rule of a fresh document', () {
+    test('simple mode gets simpleContextNotice instead of chronicle notice', () {
+      final doc = CompactDocument()
+        ..applyEdit(heading: 'Key Events', content: 'Day 1.');
+
+      final prompt = CompactionService.buildRulePrompt(
+        rule: CompactRule(id: 'b', name: 'Cast', prompt: 'characters'),
+        document: doc,
+        transcript: 'User: hi.',
+        asChronicle: false,
+      );
+
+      expect(prompt.contains(CompactionService.reviseNotice), isFalse);
+      expect(prompt.contains(CompactionService.simpleContextNotice), isTrue);
+    });
+
+    test('reviseNotice is absent for the first rule of a fresh document', () {
       final prompt = CompactionService.buildRulePrompt(
         rule: CompactRule(id: 'a', name: 'Key Events', prompt: 'chronology'),
         document: CompactDocument(),
         transcript: 'User: hi.',
+        asChronicle: true,
       );
 
       expect(prompt.contains(CompactionService.reviseNotice), isFalse);
       expect(prompt.contains('empty, you are the first rule'), isTrue);
     });
 
-    test('the notice sits between the document and the transcript', () {
+    test('the notice sits between the document and the rule instruction', () {
       final doc = CompactDocument()
         ..applyEdit(heading: 'Key Events', content: 'Day 1.');
 
@@ -397,6 +420,7 @@ void main() {
         rule: CompactRule(id: 'a', name: 'Key Events', prompt: 'chronology'),
         document: doc,
         transcript: 'User: hi.',
+        asChronicle: true,
       );
 
       expect(
@@ -407,6 +431,179 @@ void main() {
         prompt.indexOf(CompactionService.reviseNotice),
         lessThan(prompt.indexOf('YOUR INSTRUCTION')),
       );
+    });
+
+    test('strips legacy trailing CONVERSATION TRANSCRIPT header from rule', () {
+      final prompt = CompactionService.buildRulePrompt(
+        rule: CompactRule(
+          id: 'a',
+          name: 'Story So Far',
+          prompt: SummarizeDefaults.defaultCompressPrompt,
+        ),
+        document: CompactDocument(),
+        transcript: 'User: hi.',
+        asChronicle: true,
+      );
+
+      expect(prompt.endsWith('CONVERSATION TRANSCRIPT:'), isFalse);
+      expect(prompt, startsWith(CompactionService.cacheablePrefix('User: hi.')));
+    });
+  });
+
+  group('patch mode applies targeted edits and keeps untouched history', () {
+    test('patches exact substring and appends new entries in one call', () {
+      final doc = CompactDocument.parse(
+        '## Key Events\n\n'
+        '- Day 1: Schiwi arrives at the docks.\n'
+        '- Day 2: The shard is locked.\n'
+        '- Day 3: Old Man Wu warns about the syndicate.',
+      );
+
+      final touched = doc.applyToolArguments(
+        jsonEncode({
+          'heading': 'Key Events',
+          'mode': 'patch',
+          'edits': [
+            {
+              'find': '- Day 2: The shard is locked.',
+              'replace': '- Day 2: The shard was unlocked at the clinic.',
+            },
+          ],
+          'content': '- Day 4: They depart for the safehouse.',
+        }),
+        ownHeading: 'Key Events',
+      );
+
+      expect(touched, 'Key Events');
+      final body = doc.sections.single.body;
+      expect(body, contains('- Day 1: Schiwi arrives at the docks.'));
+      expect(body, contains('- Day 2: The shard was unlocked at the clinic.'));
+      expect(body, contains('- Day 3: Old Man Wu warns about the syndicate.'));
+      expect(body, contains('- Day 4: They depart for the safehouse.'));
+      expect(body, isNot(contains('is locked')));
+    });
+
+    test('falls back to trimmed-line matching when indentation differs', () {
+      final doc = CompactDocument.parse(
+        '## Open Threads\n\n'
+        '- Find the courier\n'
+        '- Decrypt the black shard',
+      );
+
+      doc.applyPatch(
+        heading: 'Open Threads',
+        edits: const [
+          DocumentPatchEdit(find: '  - Find the courier  ', replace: ''),
+        ],
+      );
+
+      expect(doc.sections.single.body, '- Decrypt the black shard');
+    });
+
+    test('no-op patch preserves the existing section unchanged', () {
+      final doc = CompactDocument.parse('## Cast\n\n### Wu\nFixer.');
+      final touched = doc.applyToolArguments(
+        jsonEncode({'heading': 'Cast', 'mode': 'patch', 'edits': []}),
+        ownHeading: 'Cast',
+      );
+
+      expect(touched, 'Cast');
+      expect(doc.sections.single.body, '### Wu\nFixer.');
+    });
+
+    test('patch on a missing section creates it from content and demotes headings', () {
+      final doc = CompactDocument();
+      doc.applyToolArguments(
+        jsonEncode({
+          'heading': 'Cast',
+          'mode': 'patch',
+          'content': '## Wu\nFixer.',
+        }),
+        ownHeading: 'Cast',
+      );
+
+      expect(doc.sections, hasLength(1));
+      expect(doc.sections.single.body, '### Wu\nFixer.');
+    });
+
+    test('tool specs expose patch mode and edits schema', () {
+      final openAi = CompactionService.buildToolSpec();
+      final props =
+          (openAi['function'] as Map)['parameters']['properties'] as Map;
+      expect((props['mode'] as Map)['enum'], contains('patch'));
+      expect(props.containsKey('edits'), isTrue);
+
+      final gemini = CompactionService.buildGeminiFunctionDeclarations().single;
+      final geminiProps = (gemini['parameters'] as Map)['properties'] as Map;
+      expect(geminiProps.containsKey('edits'), isTrue);
+
+      final locked = CompactionService.buildToolSpec(incrementalOnly: true);
+      final lockedMode =
+          ((locked['function'] as Map)['parameters']['properties']['mode']
+              as Map)['enum'];
+      expect(lockedMode, ['patch', 'append']);
+    });
+
+    test('disallowReplace refuses to wipe out a long existing section', () {
+      final doc = CompactDocument.parse(
+        '## Key Events\n\n'
+        'Day 1: Long established history covering twenty words of important '
+        'details and multiple ongoing story arcs that must survive.',
+      );
+
+      doc.applyToolArguments(
+        jsonEncode({
+          'heading': 'Key Events',
+          'mode': 'replace',
+          'content': 'Day 2: Only recent chat.',
+        }),
+        ownHeading: 'Key Events',
+        disallowReplace: true,
+      );
+
+      expect(doc.sections.single.body, contains('Day 1: Long established'));
+      expect(doc.sections.single.body, contains('Day 2: Only recent chat.'));
+    });
+
+    test('adoptMatchingSections maps merged chronicle headings in-place', () {
+      final doc = CompactDocument.parse(
+        '## Story So Far\n\nArc 1.\n\n'
+        '## Cast\n\nHero.\n\n'
+        '## Relationships\n\nAllies.\n\n'
+        '## World and Setting\n\nAcademy.\n\n'
+        '## Open Threads\n\nMystery.\n\n'
+        '## Unrelated Scratch\n\nOld note.',
+      );
+      final rules = [
+        CompactRule(id: '1', name: 'Key Events', prompt: 'p'),
+        CompactRule(id: '2', name: 'Characters', prompt: 'p'),
+        CompactRule(id: '3', name: 'Relationships and Dynamics', prompt: 'p'),
+        CompactRule(id: '4', name: 'Established Lore', prompt: 'p'),
+        CompactRule(id: '5', name: 'Unresolved Threads', prompt: 'p'),
+        CompactRule(id: '6', name: 'Cast and Voices', prompt: 'p'),
+      ];
+
+      final adopted = CompactionService.adoptMatchingSections(doc, rules);
+
+      expect(adopted, {
+        'Story So Far': 'Key Events',
+        'Cast': 'Characters',
+        'Relationships': 'Relationships and Dynamics',
+        'World and Setting': 'Established Lore',
+        'Open Threads': 'Unresolved Threads',
+      });
+      expect(doc.hasSection('Key Events'), isTrue);
+      expect(
+        doc.sections.firstWhere((s) => s.heading == 'Key Events').body,
+        'Arc 1.',
+      );
+      expect(
+        doc.sections.firstWhere((s) => s.heading == 'Characters').body,
+        'Hero.',
+      );
+      expect(CompactionService.leftoverSections(doc, rules), [
+        'Unrelated Scratch',
+      ]);
     });
   });
 
