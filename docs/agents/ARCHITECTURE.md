@@ -11,7 +11,7 @@ AIRP is a highly customizable, privacy-focused AI chat client built with Flutter
 It is a unified interface for multiple AI providers (Gemini, OpenRouter, NVIDIA,
 Ollama, and others) with a focus on roleplay features and modular architecture.
 
-Current version: `0.8.3.11` (`pubspec.yaml` `0.8.3+30`). Target: `0.8.3` release.
+Current version: `0.8.4` (`pubspec.yaml` `0.8.4+31`).
 
 **Quick map:** [Project overview](#project-overview) |
 [Building and running](#building-and-running) |
@@ -56,7 +56,9 @@ Current version: `0.8.3.11` (`pubspec.yaml` `0.8.3+30`). Target: `0.8.3` release
     *   `LorebookService`: current-input lore recognition. See "Lore recognition" below.
     *   `LibraryService`: `.airp` backup export/import whitelist and merging.
     *   `WebSearchService`: BYOK web search across 6 backends.
-    *   `UpdateService`: GitHub Releases version check, APK download, native installer trigger.
+    *   `UpdateService`: GitHub Releases version check (against `appVersion`), APK download with HTTP validation, native installer + unknown-sources check.
+    *   `BackgroundExecutionService`: Android `dataSync` foreground service (`AirpGenerationService.kt`) keeping active streams and compactions alive when switching apps.
+    *   `StorageInfoService`: measures installed app size (Android `com.airp/storage` channel) and UTF-8 conversation storage sizes for `SettingsHeader`.
 *   **Persistence:** `shared_preferences` for settings AND sessions. Sessions are a
     single JSON string under the `airp_sessions` key, not separate files.
     `flutter_secure_storage` for API keys.
@@ -65,7 +67,7 @@ Current version: `0.8.3.11` (`pubspec.yaml` `0.8.3+30`). Target: `0.8.3` release
 
 *   **Install dependencies:** `flutter pub get`
 *   **Run:** `flutter run` (Android, iOS, Web, Windows, macOS, Linux)
-*   **Test:** `flutter test` (498 tests, all passing)
+*   **Test:** `flutter test` (514 tests, all passing)
 *   **Analyze:** `flutter analyze` (clean)
 *   **Release APK:** `flutter build apk --release`
 
@@ -770,11 +772,34 @@ guards this.
     that should survive backup import must be added to `importLibrary`'s
     whitelist.
 *   **In-app Android updater:** `UpdateService` and `UpdateProvider` check
-    `https://api.github.com/repos/JCDC0/AIRP/releases/latest` (24-hour throttle
-    under `airp_update_last_check`, skip state under `airp_update_skipped_version`),
-    stream the APK to `getTemporaryDirectory()`, and launch Android's package
-    installer over the `com.airp/updater` `MethodChannel` in `MainActivity.kt`
-    using `FileProvider` (`file_paths.xml`).
+    `https://api.github.com/repos/JCDC0/AIRP/releases/latest` comparing against
+    `appVersion` (not `PackageInfo.version`, which lacks 4-part patch labels),
+    with a 24-hour auto-check throttle (`airp_update_last_check`) and skip state
+    (`airp_update_skipped_version`). Returns a typed `UpdateCheckResult` so
+    forced checks surface `Up to date` or exact errors, validates HTTP 200 and
+    non-empty bytes during download, always displays download/install errors in
+    `UpdateSettingsPanel`, and checks `canRequestPackageInstalls()` in
+    `MainActivity.kt` (opening Android's unknown-sources settings screen if
+    needed) before launching `ACTION_VIEW` via `FileProvider`.
+*   **Windowed chat rendering (`MessageWindow`):** `ChatMessagesList` renders
+    a sliding window of messages (`initialCount = 10`, `pageStep = 5`,
+    `maxVisible = 15`) so long conversations open cleanly at the bottom via
+    `jumpToBottomSettled()` without layout lag. Scrolling near the top/bottom
+    edges loads 5 blocks at a time and anchors via `Scrollable.ensureVisible`
+    on the overlap boundary; `scrollToTop()`, `scrollToBottom()`,
+    `pointAtChronicle()`, and In-Chat Find (`scrollToMessage()`) shift the
+    window as needed. Windowing is strictly UI-only and never trims
+    `ChatProvider.messages` or outbound JSON payloads. Guarded by
+    `test/message_window_test.dart`.
+*   **Background execution on Android:** `BackgroundExecutionService` +
+    `AirpGenerationService.kt` (`foregroundServiceType="dataSync"`, bounded
+    15-minute `PARTIAL_WAKE_LOCK`) are kept in sync from `ChatProvider` while
+    any stream, non-streamed generation, or compaction is active, preventing
+    Android from suspending network sockets when the user switches apps.
+*   **Storage counter & model auto-refresh:** `SettingsHeader` displays live
+    `App` / `Chats` / `Current` storage usage via `StorageInfoService`.
+    `ModelSelector` auto-refreshes `ChatProvider.refreshCurrentModels()` in the
+    background when opened while keeping cached models searchable.
 *   **Visual effects & CRT:** Particles run on a single `Ticker` and single
     `Canvas.drawAtlas` call drawing a deterministic prefix of a fixed-seed pool
     (sliders are percentages of the max pool so raising them adds particles
@@ -814,8 +839,12 @@ documents remains open.
 The highest-priority open item is the remaining cause of permanent,
 unrecoverable data loss, in `AUDIT-0.8-ADDENDUM.md` section 2:
 
-*   **2.1** a corrupt `airp_sessions` blob wipes every conversation, and the next
-    autosave overwrites it.
+*   **2.1** (corrupt `airp_sessions` blob wiping all conversations) was FIXED in
+    `0.8.4`: `SessionService.loadSessions()` parses per-session inside
+    `try/catch`, backs up any corrupt raw payload to
+    `airp_sessions_corrupt_<epochMs>`, and sets `loadFailed` so
+    `persistSessions()` refuses to overwrite unread data. Guarded by
+    `test/session_service_corrupt_guard_test.dart`.
 
 **2.2** (background stream completions never written to disk) was FIXED in
 `0.7.29` and is guarded by `test/session_service_background_persist_test.dart`.

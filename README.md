@@ -27,8 +27,8 @@
 
 * **8 built-in backends**: Google Gemini, OpenRouter, NanoGPT, NVIDIA NIM, DeepSeek, Ollama, OpenAI Compatible, and Local.
 * **Automatic model discovery**: Entering an API key or server URL loads available models automatically, showing pricing, context limits, or local parameter/quantization details when the provider reports them.
-* **Searchable Model Manager**: Filter models instantly, bookmark favorites to pin them to the top, view full model metadata, and refresh the list in place.
-* **Background streaming**: Start a reply, switch to another conversation, and let it finish in the background with status indicators in the conversation list.
+* **Searchable Model Manager**: Opening the model picker automatically refreshes the provider's live model list in the background while keeping cached models searchable, with favorite bookmarking and full model metadata.
+* **Background streaming & app switching**: Send a message, switch to another conversation or another Android app, and let AIRP keep generating or compacting in the background with an active status notification until the reply finishes.
 * **Flexible delivery**: Toggle **Stream Replies** off if you prefer complete single-shot responses, and choose OpenRouter **Service Tiers** (`Default`, `Flex`, `Priority`, or `Ultrafast`) when supported.
 * **Multimodal attachments**: Attach images, PDFs, and text files directly in chat.
 
@@ -62,9 +62,10 @@ Long roleplays eventually outgrow any context window. Tap the **Summarize / Cont
 
 * **Conversation Management**: Search chats by title, star favorites to pin them to the top, fork from any message, edit/copy/delete messages, and step through regenerated reply versions (`2/3`).
 * **In-Chat Find**: Press `Ctrl+F` / `Cmd+F` (or tap the magnifying glass) to search inside a conversation, step through matches (`Ctrl+G` / `Cmd+G`), and highlight hits inline.
-* **Live Context Counter & Token Usage**: Track estimated context usage in the top bar (calibrated to each provider's actual reported token usage) plus per-message token breakdowns.
-* **Backups & Config Packs**: Export or import conversations as `.airp` files (merged safely without duplicating), save named **Config Packs** for all your settings and themes, and import SillyTavern Chat-Completion presets.
-* **In-App Updates (Android)**: AIRP checks GitHub Releases for newer versions and can download and launch updates directly from the Settings header.
+* **Fast Long-Chat Viewing**: Opening a long conversation loads the latest 10 blocks straight at the bottom and smoothly pages older blocks as you scroll up (up to 15 shown at once) without hiding any context sent to the AI.
+* **Live Context Counter, Token Usage & Storage**: Track estimated context usage in the top bar, per-message token breakdowns, and app/conversation storage space right below the version number in Settings.
+* **Backups, Safety & Config Packs**: Export or import conversations as `.airp` files (merged safely without duplicating), protect saved chats with automatic corrupt-data backups, save named **Config Packs**, and import SillyTavern Chat-Completion presets.
+* **In-App Updates (Android)**: Tap the version number in Settings (or let the daily check run) to check GitHub Releases, download the latest APK with live progress, and launch the installer directly.
 
 ### Visuals, Atmosphere & Multi-Device Scaling
 

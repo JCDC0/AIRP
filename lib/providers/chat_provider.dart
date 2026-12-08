@@ -17,6 +17,7 @@ import '../services/session_service.dart';
 import '../services/model_registry_service.dart';
 import '../services/api_key_service.dart';
 import '../services/streaming_coordinator_service.dart';
+import '../services/background_execution_service.dart';
 import '../services/strategies/strategy_resolver.dart';
 import '../utils/constants.dart';
 import '../utils/token_utils.dart';
@@ -295,8 +296,44 @@ class ChatProvider extends ChangeNotifier {
     _loadSystemPrompts();
   }
 
+  bool get _hasActiveBackgroundWork =>
+      _streamingCoordinator.streamingSessionIds.isNotEmpty ||
+      _nonStreamingLoading ||
+      isCompacting;
+
+  void _syncBackgroundExecution() {
+    if (!_hasActiveBackgroundWork) {
+      BackgroundExecutionService.sync(active: false);
+      return;
+    }
+    final text = isCompacting
+        ? (_compactProgress.isEmpty
+              ? 'Compacting conversation...'
+              : 'Compacting: $_compactProgress')
+        : 'Generating response...';
+    BackgroundExecutionService.sync(active: true, title: 'AIRP', text: text);
+  }
+
+  /// Whether the active provider has enough configuration (or a public
+  /// catalogue) to auto-refresh its model list when the picker opens.
+  bool get canAutoRefreshModels {
+    if (_currentProvider == AiProvider.openRouter) return true;
+    if (_currentProvider.needsApiKey) {
+      return _getProviderKey(_currentProvider).trim().isNotEmpty;
+    }
+    final custom = _customEndpointFor(_currentProvider);
+    return custom != null && custom.trim().isNotEmpty;
+  }
+
+  @override
+  void notifyListeners() {
+    _syncBackgroundExecution();
+    super.notifyListeners();
+  }
+
   @override
   void dispose() {
+    BackgroundExecutionService.sync(active: false);
     _modelAutoFetchTimer?.cancel();
     _settingsSaveTimer?.cancel();
     _sessionService.dispose();

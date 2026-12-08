@@ -6,32 +6,96 @@ import '../models/chat_models.dart';
 
 class SessionService {
   static const String sessionsKey = 'airp_sessions';
+  static const String corruptBackupKeyPrefix = 'airp_sessions_corrupt_';
 
   List<ChatSessionData> savedSessions = [];
   Timer? _autoSaveTimer;
   VoidCallback? _pendingSave;
   final VoidCallback onStateChanged;
 
+  bool _loadFailed = false;
+
+  /// True when the last [loadSessions] call could not recover any session from
+  /// a non-empty stored blob. While true, [persistSessions] refuses to
+  /// overwrite [sessionsKey] so corrupt data is never silently wiped.
+  bool get loadFailed => _loadFailed;
+
+  /// Backup key created if [loadSessions] encountered corrupt JSON.
+  String? lastCorruptBackupKey;
+
   SessionService({required this.onStateChanged});
+
+  /// Clears [loadFailed] after an explicit recovery or user reset.
+  void clearLoadFailure() {
+    _loadFailed = false;
+  }
 
   void dispose() {
     _autoSaveTimer?.cancel();
   }
 
+  Future<void> _backupCorruptPayload(
+    SharedPreferences prefs,
+    String rawData,
+  ) async {
+    try {
+      final key =
+          '$corruptBackupKeyPrefix${DateTime.now().millisecondsSinceEpoch}';
+      await prefs.setString(key, rawData);
+      lastCorruptBackupKey = key;
+    } catch (e) {
+      debugPrint('Failed to back up corrupt sessions payload: $e');
+    }
+  }
+
   Future<void> loadSessions() async {
+    _loadFailed = false;
+    lastCorruptBackupKey = null;
     final prefs = await SharedPreferences.getInstance();
     final String? data = prefs.getString(sessionsKey);
-    if (data != null) {
+    if (data == null || data.trim().isEmpty) return;
+
+    final List<dynamic> jsonList;
+    try {
+      final decoded = jsonDecode(data);
+      if (decoded is! List) {
+        throw const FormatException('airp_sessions root is not a JSON list');
+      }
+      jsonList = decoded;
+    } catch (e) {
+      debugPrint("Error loading sessions: $e");
+      _loadFailed = true;
+      await _backupCorruptPayload(prefs, data);
+      return;
+    }
+
+    final parsed = <ChatSessionData>[];
+    var corruptEntries = 0;
+    for (final entry in jsonList) {
       try {
-        final List<dynamic> jsonList = jsonDecode(data);
-        savedSessions = jsonList
-            .map((j) => dropEmptyAssistantPlaceholders(ChatSessionData.fromJson(j)))
-            .toList();
-        onStateChanged();
+        if (entry is! Map) {
+          throw const FormatException('Session entry is not a JSON object');
+        }
+        final map = Map<String, dynamic>.from(entry);
+        parsed.add(
+          dropEmptyAssistantPlaceholders(ChatSessionData.fromJson(map)),
+        );
       } catch (e) {
-        debugPrint("Error loading sessions: $e");
+        corruptEntries++;
+        debugPrint('Skipping corrupt session entry: $e');
       }
     }
+
+    if (corruptEntries > 0) {
+      await _backupCorruptPayload(prefs, data);
+      if (parsed.isEmpty && jsonList.isNotEmpty) {
+        _loadFailed = true;
+        return;
+      }
+    }
+
+    savedSessions = parsed;
+    onStateChanged();
   }
 
   /// Removes assistant messages that carry no content of any kind.
@@ -92,6 +156,12 @@ class SessionService {
   }
 
   Future<void> persistSessions() async {
+    if (_loadFailed) {
+      debugPrint(
+        'Refusing to overwrite $sessionsKey because the previous load failed.',
+      );
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     final originalPayload = _encodeSessionsPayload(savedSessions);
     if (await _tryPersistSessionsSnapshot(prefs, originalPayload)) {

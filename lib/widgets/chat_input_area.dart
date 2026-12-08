@@ -22,7 +22,18 @@ class ChatInputArea extends StatefulWidget {
   /// Controller for the chat message list scroll position.
   final ScrollController scrollController;
 
-  const ChatInputArea({super.key, required this.scrollController});
+  /// Optional window-aware scroll-to-top handler.
+  final VoidCallback? onScrollToTop;
+
+  /// Optional window-aware scroll-to-bottom handler.
+  final VoidCallback? onScrollToBottom;
+
+  const ChatInputArea({
+    super.key,
+    required this.scrollController,
+    this.onScrollToTop,
+    this.onScrollToBottom,
+  });
 
   @override
   State<ChatInputArea> createState() => _ChatInputAreaState();
@@ -266,6 +277,10 @@ class _ChatInputAreaState extends State<ChatInputArea>
 
   /// Scrolls the chat list to the top.
   void _scrollToTop() {
+    if (widget.onScrollToTop != null) {
+      widget.onScrollToTop!();
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (widget.scrollController.hasClients) {
         widget.scrollController.animateTo(
@@ -279,6 +294,10 @@ class _ChatInputAreaState extends State<ChatInputArea>
 
   /// Scrolls the chat list to the bottom.
   void _scrollToBottom() {
+    if (widget.onScrollToBottom != null) {
+      widget.onScrollToBottom!();
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (widget.scrollController.hasClients) {
         widget.scrollController.animateTo(

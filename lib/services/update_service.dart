@@ -2,9 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../utils/version.dart';
 
 class ReleaseInfo {
   final String version;
@@ -20,57 +20,131 @@ class ReleaseInfo {
   });
 }
 
+enum UpdateCheckStatus { available, upToDate, error }
+
+class UpdateCheckResult {
+  final UpdateCheckStatus status;
+  final ReleaseInfo? release;
+  final String? latestTag;
+  final String? errorMessage;
+
+  const UpdateCheckResult._({
+    required this.status,
+    this.release,
+    this.latestTag,
+    this.errorMessage,
+  });
+
+  factory UpdateCheckResult.available(ReleaseInfo release) =>
+      UpdateCheckResult._(
+        status: UpdateCheckStatus.available,
+        release: release,
+        latestTag: release.version,
+      );
+
+  factory UpdateCheckResult.upToDate(String latestTag) => UpdateCheckResult._(
+    status: UpdateCheckStatus.upToDate,
+    latestTag: latestTag,
+  );
+
+  factory UpdateCheckResult.error(String message) => UpdateCheckResult._(
+    status: UpdateCheckStatus.error,
+    errorMessage: message,
+  );
+}
+
+enum ApkInstallStatus { launched, permissionRequired, failed }
+
 class UpdateService {
   static const String _prefLastCheck = 'airp_update_last_check';
   static const String _prefSkippedVersion = 'airp_update_skipped_version';
   static const String _repoOwner = 'JCDC0';
   static const String _repoName = 'AIRP';
   static const Duration _checkInterval = Duration(hours: 24);
+  static const Duration _requestTimeout = Duration(seconds: 15);
 
   static const _channel = MethodChannel('com.airp/updater');
 
-  static Future<ReleaseInfo?> checkForUpdate() async {
+  /// Checks GitHub Releases for a newer version than [currentVersion]
+  /// (defaulting to [appVersion], the app's single source of truth).
+  static Future<UpdateCheckResult> checkForUpdate({
+    http.Client? client,
+    String? currentVersion,
+  }) async {
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
     try {
-      final response = await http.get(
-        Uri.parse(
-          'https://api.github.com/repos/$_repoOwner/$_repoName/releases/latest',
-        ),
-        headers: {
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': 'AIRP-Android-App',
-        },
-      );
+      final response = await activeClient
+          .get(
+            Uri.parse(
+              'https://api.github.com/repos/$_repoOwner/$_repoName/releases/latest',
+            ),
+            headers: const {
+              'Accept': 'application/vnd.github+json',
+              'User-Agent': 'AIRP-Android-App',
+            },
+          )
+          .timeout(_requestTimeout);
 
-      if (response.statusCode != 200) return null;
+      if (response.statusCode == 404) {
+        return UpdateCheckResult.error('No GitHub release published yet.');
+      }
+      if (response.statusCode != 200) {
+        return UpdateCheckResult.error(
+          'Update check failed (HTTP ${response.statusCode}).',
+        );
+      }
 
       final json = jsonDecode(response.body) as Map<String, dynamic>;
-      final tagName = (json['tag_name'] as String?)?.replaceAll(RegExp(r'^[vV]'), '');
-      if (tagName == null) return null;
-
-      final packageInfo = await PackageInfo.fromPlatform();
-      if (!isNewerVersion(tagName, packageInfo.version)) return null;
-
-      final assets = json['assets'] as List<dynamic>? ?? [];
-      final apkAsset = assets.cast<Map<String, dynamic>>().where(
-        (a) => (a['name'] as String? ?? '').endsWith('.apk'),
+      final tagName = (json['tag_name'] as String?)?.replaceAll(
+        RegExp(r'^[vV]'),
+        '',
       );
-      if (apkAsset.isEmpty) return null;
+      if (tagName == null || tagName.isEmpty) {
+        return UpdateCheckResult.error('Latest release is missing a version tag.');
+      }
 
-      final asset = apkAsset.first;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
         _prefLastCheck,
         DateTime.now().toIso8601String(),
       );
 
-      return ReleaseInfo(
-        version: tagName,
-        changelog: json['body'] as String? ?? '',
-        downloadUrl: asset['browser_download_url'] as String,
-        fileSize: asset['size'] as int? ?? 0,
+      final localVersion = currentVersion ?? appVersion;
+      if (!isNewerVersion(tagName, localVersion)) {
+        return UpdateCheckResult.upToDate(tagName);
+      }
+
+      final assets = json['assets'] as List<dynamic>? ?? [];
+      final apkAssets = assets.cast<Map<String, dynamic>>().where(
+        (a) => (a['name'] as String? ?? '').toLowerCase().endsWith('.apk'),
       );
-    } catch (_) {
-      return null;
+      if (apkAssets.isEmpty) {
+        return UpdateCheckResult.error(
+          'Release v$tagName has no APK asset attached.',
+        );
+      }
+
+      final asset = apkAssets.first;
+      final downloadUrl = asset['browser_download_url'] as String? ?? '';
+      if (downloadUrl.isEmpty) {
+        return UpdateCheckResult.error(
+          'Release v$tagName APK has no download URL.',
+        );
+      }
+
+      return UpdateCheckResult.available(
+        ReleaseInfo(
+          version: tagName,
+          changelog: json['body'] as String? ?? '',
+          downloadUrl: downloadUrl,
+          fileSize: (asset['size'] as num?)?.toInt() ?? 0,
+        ),
+      );
+    } catch (e) {
+      return UpdateCheckResult.error('Update check failed: $e');
+    } finally {
+      if (ownsClient) activeClient.close();
     }
   }
 
@@ -81,8 +155,10 @@ class UpdateService {
     final remoteBase = cleanRemote.split('-').first.split('+').first;
     final localBase = cleanLocal.split('-').first.split('+').first;
 
-    final remoteParts = remoteBase.split('.').map((s) => int.tryParse(s) ?? 0).toList();
-    final localParts = localBase.split('.').map((s) => int.tryParse(s) ?? 0).toList();
+    final remoteParts =
+        remoteBase.split('.').map((s) => int.tryParse(s) ?? 0).toList();
+    final localParts =
+        localBase.split('.').map((s) => int.tryParse(s) ?? 0).toList();
 
     final maxLen = remoteParts.length > localParts.length
         ? remoteParts.length
@@ -129,46 +205,78 @@ class UpdateService {
 
   static Future<String> downloadApk(
     String url,
-    void Function(double progress) onProgress,
-  ) async {
+    void Function(double? progress) onProgress, {
+    http.Client? client,
+    String? destinationPath,
+  }) async {
     final request = http.Request('GET', Uri.parse(url));
     request.headers['User-Agent'] = 'AIRP-Android-App';
-    final client = http.Client();
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
+    File? targetFile;
 
     try {
-      final response = await client.send(request);
-      final contentLength = response.contentLength ?? 0;
-      final dir = await getTemporaryDirectory();
-      final filePath = '${dir.path}/update.apk';
-      final file = File(filePath);
-      final sink = file.openWrite();
-
-      int received = 0;
-      await for (final chunk in response.stream) {
-        sink.add(chunk);
-        received += chunk.length;
-        if (contentLength > 0) {
-          onProgress(received / contentLength);
-        }
+      final response = await activeClient.send(request).timeout(_requestTimeout);
+      if (response.statusCode != 200) {
+        throw Exception('HTTP ${response.statusCode} while downloading APK');
       }
 
-      await sink.flush();
-      await sink.close();
+      final contentLength = response.contentLength ?? 0;
+      final filePath =
+          destinationPath ?? '${(await getTemporaryDirectory()).path}/update.apk';
+      targetFile = File(filePath);
+      final sink = targetFile.openWrite();
+
+      int received = 0;
+      if (contentLength <= 0) {
+        onProgress(null);
+      }
+      try {
+        await for (final chunk in response.stream) {
+          sink.add(chunk);
+          received += chunk.length;
+          if (contentLength > 0) {
+            onProgress((received / contentLength).clamp(0.0, 1.0));
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      if (received == 0) {
+        throw Exception('Downloaded APK was empty');
+      }
       return filePath;
+    } catch (e) {
+      if (targetFile != null && await targetFile.exists()) {
+        try {
+          await targetFile.delete();
+        } catch (_) {}
+      }
+      rethrow;
     } finally {
-      client.close();
+      if (ownsClient) activeClient.close();
     }
   }
 
-  static Future<bool> installApk(String filePath) async {
+  static Future<ApkInstallStatus> installApk(String filePath) async {
     try {
-      final result = await _channel.invokeMethod<bool>(
+      final result = await _channel.invokeMethod<dynamic>(
         'installApk',
         {'filePath': filePath},
       );
-      return result ?? false;
+      if (result == 'launched' || result == true) {
+        return ApkInstallStatus.launched;
+      }
+      if (result == 'permission_required') {
+        return ApkInstallStatus.permissionRequired;
+      }
+      return ApkInstallStatus.failed;
     } on PlatformException {
-      return false;
+      return ApkInstallStatus.failed;
+    } on MissingPluginException {
+      return ApkInstallStatus.failed;
     }
   }
 }

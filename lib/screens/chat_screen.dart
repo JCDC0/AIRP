@@ -336,11 +336,10 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       _previousSessionId = chatProvider.currentSessionId;
       final pointAtChronicle = chatProvider.takePointAtChronicle();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!_scrollController.hasClients) return;
         if (pointAtChronicle) {
           _messagesListKey.currentState?.pointAtChronicle();
         } else {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+          _messagesListKey.currentState?.jumpToBottomSettled();
         }
       });
     }
@@ -453,6 +452,11 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                             bottom: 0,
                             child: ChatInputArea(
                               scrollController: _scrollController,
+                              onScrollToTop: () =>
+                                  _messagesListKey.currentState?.scrollToTop(),
+                              onScrollToBottom: () => _messagesListKey
+                                  .currentState
+                                  ?.scrollToBottom(),
                             ),
                           ),
 

@@ -17,7 +17,8 @@ class UpdateSettingsPanel extends StatelessWidget {
     if (!updateProvider.updateAvailable &&
         !updateProvider.isDownloading &&
         !updateProvider.isChecking &&
-        updateProvider.error == null) {
+        updateProvider.error == null &&
+        updateProvider.statusMessage == null) {
       return const SizedBox.shrink();
     }
 
@@ -50,7 +51,30 @@ class UpdateSettingsPanel extends StatelessWidget {
                 ],
               ),
             ),
-          if (updateProvider.error != null && !updateProvider.updateAvailable)
+          if (updateProvider.statusMessage != null && !updateProvider.isChecking)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.check_circle_outline,
+                    color: Colors.greenAccent,
+                    size: 16,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      updateProvider.statusMessage!,
+                      style: TextStyle(
+                        color: Colors.greenAccent,
+                        fontSize: scaleProvider.systemFontSize - 2,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (updateProvider.error != null)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
               child: Row(
@@ -227,7 +251,9 @@ class UpdateSettingsPanel extends StatelessWidget {
                       ),
                       const SizedBox(width: 12),
                       Text(
-                        '${(updateProvider.downloadProgress * 100).toInt()}%',
+                        updateProvider.downloadProgress == null
+                            ? '...'
+                            : '${(updateProvider.downloadProgress! * 100).toInt()}%',
                         style: TextStyle(
                           color: themeProvider.textColor,
                           fontSize: scaleProvider.systemFontSize - 2,

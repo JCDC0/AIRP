@@ -50,11 +50,7 @@ class ModelSelector extends StatelessWidget {
     );
 
     return GestureDetector(
-      onTap: () {
-        if (modelsList.isNotEmpty) {
-          _showModelPickerDialog(context, themeProvider);
-        }
-      },
+      onTap: () => _showModelPickerDialog(context, themeProvider),
       child: Container(
         padding: EdgeInsets.symmetric(
           horizontal: 12,
@@ -99,12 +95,17 @@ class ModelSelector extends StatelessWidget {
     );
   }
 
-  /// Displays a dialog for searching and selecting models.
+  /// Displays a dialog for searching and selecting models, automatically
+  /// refreshing the active provider's live model list in the background.
   void _showModelPickerDialog(
     BuildContext context,
     ThemeProvider themeProvider,
   ) {
     final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
+    final initialChat = Provider.of<ChatProvider>(context, listen: false);
+    if (!initialChat.isRefreshingModels && initialChat.canAutoRefreshModels) {
+      initialChat.refreshCurrentModels();
+    }
     showDialog(
       context: context,
       builder: (context) {
